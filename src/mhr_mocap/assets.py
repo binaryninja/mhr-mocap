@@ -1,0 +1,108 @@
+"""Asset and checkpoint discovery for mhr-mocap.
+
+Zero SMPL-X or MANO registration files required.
+
+Resolution order for checkpoints:
+  1. Explicit `root` argument passed to `Assets(root=...)`
+  2. `MHR_MOCAP_CHECKPOINT_DIR` environment variable
+  3. `MOCAP_CHECKPOINT_DIR` or `EXMR_CHECKPOINT_DIR` environment variable
+  4. `<MHR_MOCAP_CACHE_DIR>/checkpoints` (default `~/.cache/mhr-mocap/checkpoints`)
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+def default_cache_dir() -> Path:
+    env = os.environ.get("MHR_MOCAP_CACHE_DIR", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return (base / "mhr-mocap").resolve()
+
+
+def resolve_checkpoint_dir(root: Path | str | None = None) -> Path:
+    if root is not None:
+        return Path(root).expanduser().resolve()
+    for var in ("MHR_MOCAP_CHECKPOINT_DIR", "MOCAP_CHECKPOINT_DIR", "EXMR_CHECKPOINT_DIR"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return Path(val).expanduser().resolve()
+    return (default_cache_dir() / "checkpoints").resolve()
+
+
+def resolve_sam3db_repo(repo: Path | str | None = None) -> Path | None:
+    """Resolve `sam-3d-body` source directory, or return None if installed as a Python package."""
+    if repo is not None:
+        return Path(repo).expanduser().resolve()
+    env = os.environ.get("SAM_3D_BODY_ROOT", "").strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    cached = default_cache_dir() / "third_party" / "sam-3d-body"
+    if (cached / "sam_3d_body").is_dir():
+        return cached.resolve()
+    # If sam_3d_body is already installed in site-packages, no extra sys.path entry is needed.
+    if importlib.util.find_spec("sam_3d_body") is not None:
+        return None
+    return cached.resolve()
+
+
+@dataclass
+class Assets:
+    root: Path | None = None
+    sam3db_repo: Path | None = None
+
+    def __post_init__(self) -> None:
+        self.root = resolve_checkpoint_dir(self.root)
+        self.sam3db_repo = resolve_sam3db_repo(self.sam3db_repo)
+
+    def yolo(self, detector: str = "yolo11x") -> Path:
+        p = self.root / "yolo" / f"{detector}.pt"
+        if p.is_file():
+            return p
+        fallback = self.root / "yolo" / "yolo11m.pt"
+        return fallback if fallback.is_file() else p
+
+    @property
+    def sapiens2(self) -> Path:
+        return self.root / "sapiens2" / "sapiens2_1b_pose.safetensors"
+
+    @property
+    def sam_3d_body(self) -> Path:
+        return self.root / "sam-3d-body-dinov3"
+
+    @property
+    def mhr_model(self) -> Path:
+        return self.sam_3d_body / "assets" / "mhr_model.pt"
+
+    def sam3db_available(self) -> bool:
+        if importlib.util.find_spec("sam_3d_body") is not None:
+            return True
+        return self.sam3db_repo is not None and (self.sam3db_repo / "sam_3d_body").is_dir()
+
+    def check(self, detector: str = "yolo11x", pose_backend: str = "sapiens2") -> None:
+        required: dict[str, Path] = {
+            "YOLO person detector": self.yolo(detector),
+            "SAM 3D Body checkpoint": self.sam_3d_body / "model.ckpt",
+            "SAM 3D Body config": self.sam_3d_body / "model_config.yaml",
+            "MHR body model": self.mhr_model,
+        }
+        if pose_backend == "sapiens2":
+            required["Sapiens2-1B pose weights"] = self.sapiens2
+        else:
+            raise ValueError(f"Unsupported pose_backend: {pose_backend}")
+
+        missing = [f"  - {k}: {v}" for k, v in required.items() if not v.exists()]
+        if not self.sam3db_available():
+            missing.append(f"  - SAM 3D Body package/repo: {self.sam3db_repo}")
+        if missing:
+            raise FileNotFoundError(
+                "Missing required local model assets:\n"
+                + "\n".join(missing)
+                + "\n\nRun `mhr-mocap download` or set MHR_MOCAP_CHECKPOINT_DIR."
+            )

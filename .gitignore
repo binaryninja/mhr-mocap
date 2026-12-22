@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+htmlcov/
+.coverage
+
+# Model weights, caches, and runtime outputs
+checkpoints/
+models/
+outputs/
+jobs/
+*.ckpt
+*.safetensors
+*.onnx
+*.pt
+*.pth
+*.npz
+*.bvh
+*.fbx
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.db
+*.sqlite
+*.sqlite3
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+.env

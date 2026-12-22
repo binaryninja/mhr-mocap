@@ -1,0 +1,62 @@
+services:
+  server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mhr-mocap:latest
+    restart: unless-stopped
+    ports:
+      - "${MHR_MOCAP_PORT:-8080}:8080"
+    environment:
+      MHR_MOCAP_CACHE_DIR: /cache
+      HF_HOME: /cache/huggingface
+      TORCH_HOME: /cache/torch
+      HF_TOKEN: ${HF_TOKEN:-}
+      MHR_MOCAP_API_KEY: ${MHR_MOCAP_API_KEY:-}
+    volumes:
+      - mocap-cache:/cache
+      - ./data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  download:
+    image: mhr-mocap:latest
+    profiles: ["setup"]
+    environment:
+      MHR_MOCAP_CACHE_DIR: /cache
+      HF_HOME: /cache/huggingface
+      HF_TOKEN: ${HF_TOKEN:-}
+    volumes:
+      - mocap-cache:/cache
+    command: ["download", "--models", "all"]
+
+  cli:
+    image: mhr-mocap:latest
+    profiles: ["cli"]
+    environment:
+      MHR_MOCAP_CACHE_DIR: /cache
+      HF_HOME: /cache/huggingface
+      TORCH_HOME: /cache/torch
+    volumes:
+      - mocap-cache:/cache
+      - ./data:/data
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  mocap-cache:

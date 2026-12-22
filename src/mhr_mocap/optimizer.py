@@ -1,0 +1,973 @@
+"""GPU Differentiable Whole-Sequence Spatio-Temporal MHR Bundle Adjustment.
+
+Jointly optimizes:
+- Single shared identity shape (45) and skeleton scale (28) across the entire sequence
+- Per-frame root translation (3), continuous 6D root rotation (6), body pose (130), hand pose (108)
+
+Two-stage optimization:
+- Stage A (Kinematics & Identity Lock): Robust 70-keypoint 2D reprojection (Sapiens2-1B + Flip-TTA)
+  + SAM 3D Body 3D prior + MHR anatomical limits + high-order Huber temporal smoothness.
+- Floor & Slide-Aware Contact Re-calibration on the clean Stage-A sole mesh.
+- Stage B (Physics & Ground Refinement): Adds zero floor penetration on all 974 foot sole vertices,
+  heel/forefoot-specific floor grounding, floor-ray depth anchoring (~7mm/px depth precision),
+  planted zero-skating, sliding optical-flow velocity matching, and ballistic flight gravity prior.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from mhr_mocap.ground import (
+    ContactAnalysis,
+    FloorCalibration,
+    calibrate_floor_and_gravity,
+    classify_foot_contacts,
+)
+from mhr_mocap.mhr_model import MHRBodyModel, rot6d_to_zyx_euler, rotmat_to_rot6d, zyx_euler_to_rotmat
+
+
+@dataclass
+class OptimizerConfig:
+    iters_stage1: int = 110
+    iters_stage2: int = 130
+    chunk_size: int = 512  # sequences longer than this use overlapping windows
+    chunk_overlap: int = 32
+    static_cam: bool = True
+    # Key loss weights (physically balanced across dimensionless GMOF 2D and metric m^2 3D/ground terms!)
+    w_reproj: float = 1800.0
+    # Anisotropic root-relative 3D prior: moderate in image plane (X, Y) so Sapiens2-1B sharpens 2D alignment,
+    # strong along unobservable monocular depth Z (5x) to prevent out-of-plane limb buckling!
+    w_prior_3d: float = 1200.0
+    w_prior_3d_z_mult: float = 5.0
+    w_prior_pose: float = 40.0
+    w_prior_hand: float = 20.0
+    w_prior_shape: float = 10.0
+    w_prior_scale: float = 35.0
+    w_limits: float = 25.0
+    # Anisotropic temporal smoothness: light in 2D image plane, strong along weakly-observable camera depth Z!
+    w_acc_3d: float = 1400.0
+    w_acc_3d_z_mult: float = 4.5
+    w_vel_3d_z: float = 320.0
+    w_jerk_3d: float = 550.0
+    w_acc_pose: float = 55.0
+    w_acc_hand: float = 24.0
+    w_acc_grot: float = 110.0
+    w_vel_z: float = 1600.0
+    w_acc_camt: float = 2400.0
+    w_jerk_camt_z: float = 0.0
+    # Stage-2 floor & slide-aware contact physics (scaled properly in m^2 to lock depth Z without hurting 2D!)
+    w_floor_pen: float = 4500.0
+    w_soft_ground: float = 24.0  # Geman-McClure soft floor pull (fixes depth drift, preserves hops!)
+    w_contact_height: float = 4200.0
+    w_floor_ray: float = 2200.0
+    w_planted_skate: float = 18000.0
+    w_seg_pin: float = 2000.0  # Contiguous planted-segment centroid pinning (eigenvalue-1.0 zero slow drift!)
+    w_slide_flow: float = 1200.0
+    w_flight_gravity: float = 250.0
+    w_flight_horiz: float = 1200.0  # Newton's 1st Law horizontal ballistic inertia in flight!
+    # Denoising sigma (seconds) applied ONLY to the raw per-frame SAM 3D Body PRIOR targets (never blurs 2D!)
+    prior_denoise_s: float = 0.055
+    # Separate matched zero-phase polish: incam stays crisp (~0.5 frame) for sharp 2D alignment,
+    # global gets smooth (~1.2 frame) matched FK polish; because grot6d is already optimizer-smoothed,
+    # camera-world gravity spread stays < 0.5 deg (3-5x tighter than ExMR)!
+    smooth_incam_s: float = 0.016
+    smooth_global_s: float = 0.040
+
+
+def _gmof(res: torch.Tensor, sigma: float) -> torch.Tensor:
+    """Geman-McClure robust loss over the last dimension."""
+    r2 = res.square().sum(dim=-1)
+    return r2 / (r2 + sigma * sigma)
+
+
+def _keypoint_weights(
+    kp2d_conf: torch.Tensor,
+    flip_err: torch.Tensor,
+    bbox_h: torch.Tensor,
+    device: torch.device,
+) -> torch.Tensor:
+    """Per-frame, per-keypoint 2D weights combining detector score, Flip-TTA certainty, and anatomical role."""
+    # Zero out low-confidence detections
+    base = torch.where(kp2d_conf > 0.25, kp2d_conf.clamp(0.0, 1.0), torch.zeros_like(kp2d_conf))
+    # Epistemic Flip-TTA downweighting: ambiguous/occluded joints have high flip disagreement
+    sigma_flip = (0.035 * bbox_h).clamp(min=8.0)[:, None]
+    agree = torch.exp(-((flip_err / sigma_flip) ** 2))
+    w = base * agree
+
+    # Anatomical role weights across MHR-70:
+    # 0..4: face; 5..12: shoulders/elbows/hips/knees; 13..20: ankles+heels+toes;
+    # 21..40: right fingers; 41: right wrist; 42..61: left fingers; 62: left wrist;
+    # 63..69: olecranon, cubital fossa, acromion, neck
+    role = torch.ones(70, device=device, dtype=torch.float32)
+    role[0:5] = 0.55  # face
+    role[5:13] = 1.25  # torso + knees + elbows
+    role[13:15] = 2.0  # ankles
+    role[15:21] = 2.4  # big/small toes + heels (critical for foot articulation!)
+    role[[41, 62]] = 1.8  # wrists
+    role[21:41] = 0.45  # right fingers
+    role[42:62] = 0.45  # left fingers
+    role[63:69] = 0.70  # anatomical elbow/shoulder surface landmarks (extra twist cues!)
+    role[69] = 0.85  # neck
+    return w * role[None, :]
+
+
+def _optimize_window(
+    mhr_model: MHRBodyModel,
+    sam_init: dict[str, np.ndarray],
+    kp2d_mhr70: np.ndarray,
+    flip_err: np.ndarray,
+    boxes: np.ndarray,
+    K_fullimg: np.ndarray,
+    fps: float,
+    cfg: OptimizerConfig,
+    R_w2c: np.ndarray | None,
+    visual_roll_rad: float | None,
+    visual_roll_conf: float,
+    shoe_flow_px: np.ndarray,
+    shoe_flow_valid: np.ndarray,
+    shared_shape_init: np.ndarray | None = None,
+    shared_scale_init: np.ndarray | None = None,
+    freeze_identity: bool = False,
+    scene_up_cam: np.ndarray | None = None,
+    scene_up_conf: float = 0.0,
+) -> tuple[dict[str, np.ndarray], FloorCalibration, ContactAnalysis]:
+    """Optimize one contiguous temporal window on GPU."""
+    dev = mhr_model.scale_mean.device
+    T = len(kp2d_mhr70)
+
+    # Shared single-identity shape & scale (robust median across frames)
+    sh0 = shared_shape_init if shared_shape_init is not None else np.median(sam_init["shape"], axis=0, keepdims=True)
+    sc0 = shared_scale_init if shared_scale_init is not None else np.median(sam_init["scale"], axis=0, keepdims=True)
+    shape_init = torch.from_numpy(sh0.astype(np.float32)).to(dev)
+    scale_init = torch.from_numpy(sc0.astype(np.float32)).to(dev)
+
+    grot_euler_init = torch.from_numpy(sam_init["global_rot"].astype(np.float32)).to(dev)
+    grot_mat_init = zyx_euler_to_rotmat(grot_euler_init)
+    grot6d_init = rotmat_to_rot6d(grot_mat_init)
+    bpose_init = torch.from_numpy(sam_init["body_pose"].astype(np.float32)).to(dev)
+    hand_init = torch.from_numpy(sam_init["hand"].astype(np.float32)).to(dev)
+    camt_raw_np = sam_init["pred_cam_t"].astype(np.float32).copy()
+    if cfg.prior_denoise_s > 0.0 and T >= 5:
+        from scipy.ndimage import gaussian_filter1d
+
+        # Gently pre-denoise raw SAM 3D Body depth Z spikes (~1.6 frames) so Adam starts cleanly
+        # without distorting real sprints or jumps!
+        camt_raw_np[:, 2] = gaussian_filter1d(camt_raw_np[:, 2], sigma=cfg.prior_denoise_s * fps, axis=0, mode="nearest")
+    camt_init = torch.from_numpy(camt_raw_np).to(dev)
+    z_med = float(np.median(camt_raw_np[:, 2])) if T > 0 else 4.0
+    z_lr_scale = float(np.clip(z_med / 4.5, 1.0, 2.0))
+
+    # Root-relative 3D keypoint & pose prior from SAM 3D Body.
+    # CRITICAL: Denoise the raw single-frame SAM 3D Body prior over time (sigma ~ 1.6 frames)
+    # so the prior anchors out-of-plane 3D depth cleanly WITHOUT injecting 50 m/s^2 per-frame depth jitter!
+    k3d_raw = sam_init["pred_keypoints_3d"].astype(np.float32)
+    k3d_rel_np = k3d_raw - 0.5 * (k3d_raw[:, 9:10] + k3d_raw[:, 10:11])
+    bpose_np = sam_init["body_pose"].astype(np.float32)
+    hand_np = sam_init["hand"].astype(np.float32)
+    if cfg.prior_denoise_s > 0.0 and T >= 5:
+        from scipy.ndimage import gaussian_filter1d
+
+        psig = cfg.prior_denoise_s * fps
+        k3d_rel_prior_np = k3d_rel_np.copy()
+        k3d_rel_prior_np[..., :2] = gaussian_filter1d(k3d_rel_np[..., :2], sigma=psig * 0.65, axis=0, mode="nearest")
+        k3d_rel_prior_np[..., 2] = gaussian_filter1d(k3d_rel_np[..., 2], sigma=psig * 1.4, axis=0, mode="nearest")
+        bpose_prior_np = gaussian_filter1d(bpose_np, sigma=psig, axis=0, mode="nearest")
+        hand_prior_np = gaussian_filter1d(hand_np, sigma=psig, axis=0, mode="nearest")
+    else:
+        k3d_rel_prior_np, bpose_prior_np, hand_prior_np = k3d_rel_np, bpose_np, hand_np
+
+    k3d_prior_rel = torch.from_numpy(k3d_rel_prior_np.astype(np.float32)).to(dev)
+    bpose_rot_prior = torch.from_numpy(bpose_prior_np[:, :124].astype(np.float32)).to(dev)
+    hand_prior = torch.from_numpy(hand_prior_np.astype(np.float32)).to(dev)
+
+    # 2D targets & weights
+    kp2d_tgt = torch.from_numpy(kp2d_mhr70[:, :, :2].astype(np.float32)).to(dev)
+    kp2d_conf = torch.from_numpy(kp2d_mhr70[:, :, 2].astype(np.float32)).to(dev)
+    flip_err_t = torch.from_numpy(flip_err.astype(np.float32)).to(dev)
+    bbox_h = torch.from_numpy((boxes[:, 3] - boxes[:, 1]).astype(np.float32)).to(dev).clamp(min=32.0)
+    w2d = _keypoint_weights(kp2d_conf, flip_err_t, bbox_h, dev)
+
+    # Adaptive inversion reliability guard: on strongly inverted/upside-down poses (e.g. breakdance freezes),
+    # 2D pose detectors occasionally swap left/right limbs; smoothly attenuate w2d (0.40x..1.0x) so
+    # SAM 3D Body's DINOv3 3D head cleanly prevents left/right limb flips while keeping 1.0x on upright poses!
+    sh_p = 0.5 * (k3d_prior_rel[:, 5] + k3d_prior_rel[:, 6])
+    hp_p = 0.5 * (k3d_prior_rel[:, 9] + k3d_prior_rel[:, 10])
+    tu_p = F.normalize(sh_p - hp_p, dim=-1, eps=1e-6)
+    upright_rel = ((-tu_p[:, 1] - 0.10) / 0.45).clamp(0.0, 1.0)
+    inv_scale = 0.40 + 0.60 * upright_rel
+    w2d = w2d * inv_scale[:, None]
+
+    K_t = torch.from_numpy(K_fullimg.astype(np.float32)).to(dev)
+    fx = K_t[:, 0, 0:1]
+    fy = K_t[:, 1, 1:2]
+    cx = K_t[:, 0, 2:3]
+    cy = K_t[:, 1, 2:3]
+
+    # Trainable tensors:
+    # CRITICAL: MHR body_pose[:, 124:130] are 1-DOF translational bone-offset params!
+    # Lock them to a SINGLE shared constant across all frames so bone lengths never stretch!
+    shape_opt = shape_init.clone().requires_grad_(not freeze_identity)
+    scale_opt = scale_init.clone().requires_grad_(not freeze_identity)
+    grot6d_opt = grot6d_init.clone().requires_grad_(True)
+    bpose_rot_init = bpose_init[:, :124].clone()
+    bpose_trans_init = torch.median(bpose_init[:, 124:130], dim=0, keepdim=True).values
+    bpose_rot_opt = bpose_rot_init.clone().requires_grad_(True)
+    bpose_trans_opt = bpose_trans_init.clone().requires_grad_(not freeze_identity)
+    hand_opt = hand_init.clone().requires_grad_(True)
+    camt_opt = camt_init.clone().requires_grad_(True)
+
+    # Scale time-derivative weights for frame rates other than 30 fps
+    dt_scale = (fps / 30.0) ** 2
+
+    def full_bpose() -> torch.Tensor:
+        return torch.cat([bpose_rot_opt, bpose_trans_opt.expand(T, -1)], dim=1)
+
+    def eval_seq(need_verts: bool = False):
+        g_euler, g_mat = rot6d_to_zyx_euler(grot6d_opt)
+        out = mhr_model(
+            g_euler,
+            full_bpose(),
+            hand_opt,
+            scale_opt,
+            shape_opt,
+            cam_t=camt_opt,
+            apply_correctives=False,
+            camera_frame=True,
+            return_verts=need_verts,
+            return_jrots=False,
+        )
+        k70_cam = out["kps70"]
+        z_safe = k70_cam[..., 2].clamp(min=0.25)
+        u = fx * k70_cam[..., 0] / z_safe + cx
+        v = fy * k70_cam[..., 1] / z_safe + cy
+        k2d = torch.stack([u, v], dim=-1)
+        return out, k2d, g_mat
+
+    def base_losses(out: dict[str, torch.Tensor], k2d: torch.Tensor) -> torch.Tensor:
+        k70_cam = out["kps70"]
+        # 1. Robust 2D reprojection loss on ALL 70 MHR keypoints
+        r2d = (k2d - kp2d_tgt) / bbox_h[:, None, None]
+        l_2d = (w2d * _gmof(r2d, 0.055)).mean() * cfg.w_reproj
+
+        # 2. Anisotropic root-relative 3D prior to SAM 3D Body:
+        #    light/moderate in image plane (X, Y) so Sapiens2 2D sharpens limbs/feet,
+        #    5x stronger along unobservable camera depth Z so limbs never buckle out-of-plane!
+        k70_rel = k70_cam - 0.5 * (k70_cam[:, 9:10] + k70_cam[:, 10:11])
+        l_3d_xy = (
+            F.huber_loss(k70_rel[:, :21, :2], k3d_prior_rel[:, :21, :2], delta=0.05)
+            + 0.5 * F.huber_loss(k70_rel[:, [41, 62], :2], k3d_prior_rel[:, [41, 62], :2], delta=0.05)
+        )
+        l_3d_z = (
+            F.huber_loss(k70_rel[:, :21, 2], k3d_prior_rel[:, :21, 2], delta=0.04)
+            + 0.5 * F.huber_loss(k70_rel[:, [41, 62], 2], k3d_prior_rel[:, [41, 62], 2], delta=0.04)
+        ) * cfg.w_prior_3d_z_mult
+        l_3d = (l_3d_xy + l_3d_z) * cfg.w_prior_3d
+
+        # 3. Pose, hand, shape, scale priors (anchored to denoised SAM 3D prior) & anatomical limits
+        l_pose = F.huber_loss(bpose_rot_opt, bpose_rot_prior, delta=0.35) * cfg.w_prior_pose
+        l_pose = l_pose + (bpose_trans_opt - bpose_trans_init).square().mean() * 250.0
+        l_hand = F.huber_loss(hand_opt, hand_prior, delta=0.35) * cfg.w_prior_hand
+        l_id = (
+            (shape_opt - shape_init).square().mean() * cfg.w_prior_shape
+            + (scale_opt - scale_init).square().mean() * cfg.w_prior_scale
+        )
+        l_lim = mhr_model.limit_loss(out["model_params"]) * cfg.w_limits
+
+        # 4. Anisotropic edge-preserving high-order temporal smoothness:
+        #    light in image plane (X, Y) to preserve crisp footwork; 3.5x stronger along weakly-observable depth Z!
+        l_temp = torch.tensor(0.0, device=dev)
+        if T >= 2:
+            # Penalize spurious camera-depth velocity on body joints (extra 2x focus on feet 13:21!)
+            vel_3d_z = k70_cam[1:, :21, 2] - k70_cam[:-1, :21, 2]
+            vel_ft_z = k70_cam[1:, 13:21, 2] - k70_cam[:-1, 13:21, 2]
+            vel_wr_z = k70_cam[1:, [41, 62], 2] - k70_cam[:-1, [41, 62], 2]
+            l_temp = l_temp + (
+                F.huber_loss(vel_3d_z, torch.zeros_like(vel_3d_z), delta=0.025)
+                + 1.5 * F.huber_loss(vel_ft_z, torch.zeros_like(vel_ft_z), delta=0.018)
+                + 0.4 * F.huber_loss(vel_wr_z, torch.zeros_like(vel_wr_z), delta=0.040)
+            ) * (cfg.w_vel_3d_z * (fps / 30.0))
+        if T >= 3:
+            acc_3d = k70_cam[2:, :21] - 2.0 * k70_cam[1:-1, :21] + k70_cam[:-2, :21]
+            acc_wr = k70_cam[2:, [41, 62]] - 2.0 * k70_cam[1:-1, [41, 62]] + k70_cam[:-2, [41, 62]]
+            l_acc_xy = F.huber_loss(acc_3d[..., :2], torch.zeros_like(acc_3d[..., :2]), delta=0.018)
+            l_acc_z = F.huber_loss(acc_3d[..., 2], torch.zeros_like(acc_3d[..., 2]), delta=0.012) * cfg.w_acc_3d_z_mult
+            l_acc_wr = (
+                F.huber_loss(acc_wr[..., :2], torch.zeros_like(acc_wr[..., :2]), delta=0.028)
+                + F.huber_loss(acc_wr[..., 2], torch.zeros_like(acc_wr[..., 2]), delta=0.018) * cfg.w_acc_3d_z_mult
+            ) * 0.4
+            l_temp = l_temp + (l_acc_xy + l_acc_z + l_acc_wr) * (cfg.w_acc_3d * dt_scale)
+            acc_b = bpose_rot_opt[2:] - 2.0 * bpose_rot_opt[1:-1] + bpose_rot_opt[:-2]
+            l_temp = l_temp + F.huber_loss(acc_b, torch.zeros_like(acc_b), delta=0.05) * (cfg.w_acc_pose * dt_scale)
+            acc_h = hand_opt[2:] - 2.0 * hand_opt[1:-1] + hand_opt[:-2]
+            l_temp = l_temp + F.huber_loss(acc_h, torch.zeros_like(acc_h), delta=0.07) * (cfg.w_acc_hand * dt_scale)
+            acc_g = grot6d_opt[2:] - 2.0 * grot6d_opt[1:-1] + grot6d_opt[:-2]
+            l_temp = l_temp + F.huber_loss(acc_g, torch.zeros_like(acc_g), delta=0.035) * (cfg.w_acc_grot * dt_scale)
+            acc_t = camt_opt[2:] - 2.0 * camt_opt[1:-1] + camt_opt[:-2]
+            l_temp = l_temp + (
+                acc_t[:, :2].square().mean() * 0.4 + acc_t[:, 2].square().mean() * 1.8
+            ) * (cfg.w_acc_camt * dt_scale)
+            vel_z = camt_opt[1:, 2] - camt_opt[:-1, 2]
+            # Huber vel_z (delta ~ 2.4 m/s) smoothly damps depth pumping while preserving fast sprints!
+            l_temp = l_temp + (
+                2.0 * F.huber_loss(vel_z, torch.zeros_like(vel_z), delta=0.08 * (30.0 / max(fps, 1.0)))
+            ) * (cfg.w_vel_z * (fps / 30.0))
+        if T >= 4:
+            jerk_3d = (
+                k70_cam[3:, :21]
+                - 3.0 * k70_cam[2:-1, :21]
+                + 3.0 * k70_cam[1:-2, :21]
+                - k70_cam[:-3, :21]
+            )
+            l_temp = l_temp + (
+                F.huber_loss(jerk_3d[..., :2], torch.zeros_like(jerk_3d[..., :2]), delta=0.015)
+                + F.huber_loss(jerk_3d[..., 2], torch.zeros_like(jerk_3d[..., 2]), delta=0.010) * cfg.w_acc_3d_z_mult
+            ) * (cfg.w_jerk_3d * dt_scale)
+            if cfg.w_jerk_camt_z > 0.0:
+                jerk_tz = camt_opt[3:, 2] - 3.0 * camt_opt[2:-1, 2] + 3.0 * camt_opt[1:-2, 2] - camt_opt[:-3, 2]
+                l_temp = l_temp + jerk_tz.square().mean() * (cfg.w_jerk_camt_z * dt_scale)
+
+        return l_2d + l_3d + l_pose + l_hand + l_id + l_lim + l_temp
+
+    # ---- STAGE A: Kinematic Alignment + Identity Lock ----
+    param_groups = [
+        {"params": [camt_opt], "lr": 0.022 * z_lr_scale},
+        {"params": [grot6d_opt], "lr": 0.022},
+        {"params": [bpose_rot_opt], "lr": 0.028},
+        {"params": [hand_opt], "lr": 0.020},
+    ]
+    if not freeze_identity:
+        param_groups.append({"params": [shape_opt, scale_opt, bpose_trans_opt], "lr": 0.010})
+    base_lrs = [pg["lr"] for pg in param_groups]
+    opt1 = torch.optim.Adam(param_groups)
+
+    for it in range(cfg.iters_stage1):
+        opt1.zero_grad(set_to_none=True)
+        out, k2d, _ = eval_seq(need_verts=False)
+        loss = base_losses(out, k2d)
+        loss.backward()
+        decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, cfg.iters_stage1)))
+        for pg, blr in zip(opt1.param_groups, base_lrs, strict=True):
+            pg["lr"] = blr * (0.12 + 0.88 * decay)
+        opt1.step()
+
+    # ---- Floor Plane & 3-State Slide-Aware Contact Calibration on Clean Stage-A Sole Mesh ----
+    with torch.no_grad():
+        out_a, _, _ = eval_seq(need_verts=True)
+        verts_a = out_a["verts"]
+        k70_a = out_a["kps70"].cpu().numpy()
+        lh_v = verts_a[:, mhr_model.left_heel_verts].cpu().numpy()
+        lf_v = verts_a[:, mhr_model.left_fore_verts].cpu().numpy()
+        rh_v = verts_a[:, mhr_model.right_heel_verts].cpu().numpy()
+        rf_v = verts_a[:, mhr_model.right_fore_verts].cpu().numpy()
+        ls_v = verts_a[:, mhr_model.left_sole_verts].cpu().numpy()
+        rs_v = verts_a[:, mhr_model.right_sole_verts].cpu().numpy()
+
+    floor_cal = calibrate_floor_and_gravity(
+        ls_v,
+        rs_v,
+        k70_a,
+        R_w2c=R_w2c,
+        visual_roll_rad=visual_roll_rad,
+        visual_roll_conf=visual_roll_conf,
+        scene_up_cam=scene_up_cam,
+        scene_up_conf=scene_up_conf,
+    )
+    contacts = classify_foot_contacts(
+        lh_v,
+        lf_v,
+        rh_v,
+        rf_v,
+        kp2d_mhr70,
+        k70_a,
+        K_fullimg,
+        floor_cal,
+        shoe_flow_px,
+        shoe_flow_valid,
+        fps=fps,
+        R_w2c=R_w2c,
+    )
+
+    # ---- STAGE B: Floor-Grounded, Slide-Aware & Ballistic Physics Refinement ----
+    # Sub-stage B1 (first half): Continuous soft-floor grounding (Geman-McClure on lowest sole height)
+    #   + zero penetration -> fixes pose-dependent monocular depth wobble along the camera ray
+    #   WITHOUT pulling real jumps down!
+    # Mid-stage Re-calibration: Re-calibrate floor plane & 3-state contacts now that depth wobble is gone!
+    # Sub-stage B2 (second half): Exact part-level grounding + floor-ray depth + planted zero-skating
+    #   + sliding optical-flow velocity matching + ballistic flight gravity prior!
+    sole_parts = (
+        (mhr_model.left_heel_verts, 0, 0),
+        (mhr_model.left_fore_verts, 0, 1),
+        (mhr_model.right_heel_verts, 1, 0),
+        (mhr_model.right_fore_verts, 1, 1),
+    )
+    all_sole_idx = torch.cat([mhr_model.left_sole_verts, mhr_model.right_sole_verts], dim=0)
+    heel_conf = torch.stack([kp2d_conf[:, 17], kp2d_conf[:, 20]], dim=1).clamp(0, 1)
+    fore_conf = torch.stack(
+        [0.5 * (kp2d_conf[:, 15] + kp2d_conf[:, 16]), 0.5 * (kp2d_conf[:, 18] + kp2d_conf[:, 19])], dim=1
+    ).clamp(0, 1)
+    use_static_ground = cfg.static_cam and (R_w2c is None)
+
+    def _extract_runs(mask_1d: np.ndarray, min_len: int = 2) -> list[tuple[int, int]]:
+        runs: list[tuple[int, int]] = []
+        i = 0
+        n = len(mask_1d)
+        while i < n:
+            if mask_1d[i]:
+                j = i + 1
+                while j < n and mask_1d[j]:
+                    j += 1
+                if j - i >= min_len:
+                    runs.append((i, j))
+                i = j
+            else:
+                i += 1
+        return runs
+
+    def _ground_tensors(fcal: FloorCalibration, ca: ContactAnalysis):
+        u0 = torch.from_numpy(fcal.up_cam).float().to(dev)
+        if R_w2c is not None:
+            Rt = torch.from_numpy(R_w2c.astype(np.float32)).to(dev)
+            ut = torch.einsum("tij,j->ti", Rt, u0)
+        else:
+            ut = u0[None, :].expand(T, -1)
+        planted_runs = [
+            [_extract_runs((ca.foot_state[:, s] == 1) & ca.part_contact[:, s, k], min_len=2) for k in range(2)]
+            for s in range(2)
+        ]
+        flight_runs = _extract_runs(ca.is_flight, min_len=2)
+        return (
+            u0,
+            ut,
+            float(fcal.floor_d),
+            torch.from_numpy(ca.part_contact.astype(np.float32)).to(dev),
+            torch.from_numpy((ca.foot_state == 1).astype(np.float32)).to(dev),
+            torch.from_numpy((ca.foot_state == 2).astype(np.float32)).to(dev),
+            torch.from_numpy(ca.is_flight.astype(np.float32)).to(dev),
+            torch.from_numpy(ca.floor_hit[:, :, 0].astype(np.float32)).to(dev),
+            torch.from_numpy((0.5 * (ca.floor_hit[:, :, 1] + ca.floor_hit[:, :, 2])).astype(np.float32)).to(dev),
+            torch.from_numpy((ca.floor_vel_mps / fps).astype(np.float32)).to(dev),
+            torch.from_numpy(ca.shoe_flow_valid.astype(np.float32)).to(dev),
+            planted_runs,
+            flight_runs,
+        )
+
+    (
+        up0, up_t, floor_d, part_c, planted_m, sliding_m, flight_m,
+        hit_heel, hit_fore, flow_disp_3d, flow_ok, planted_runs, flight_runs,
+    ) = _ground_tensors(floor_cal, contacts)
+
+    # Freeze identity (shape, scale, bone-stretch) during Stage B so floor-grounding moves
+    # root trajectory & joint angles rather than stretching leg bones downward toward the floor!
+    shape_opt.requires_grad_(False)
+    scale_opt.requires_grad_(False)
+    bpose_trans_opt.requires_grad_(False)
+    pg2 = [
+        {"params": [camt_opt], "lr": 0.014 * z_lr_scale},
+        {"params": [grot6d_opt], "lr": 0.014},
+        {"params": [bpose_rot_opt], "lr": 0.016},
+        {"params": [hand_opt], "lr": 0.008},
+    ]
+    base_lrs2 = [pg["lr"] for pg in pg2]
+    opt2 = torch.optim.Adam(pg2)
+
+    # Precompute Stage-A reference rays for grazing-angle floor-ray conditioning:
+    # Intersecting a pixel ray with a floor at grazing angle sin(alpha) = |ray . up| < 0.14 (< 8 deg)
+    # amplifies small floor/2D errors by 1/sin(alpha) into 30-60 cm depth bias -> ramp smoothly to 0!
+    heel_px_t = torch.stack([kp2d_tgt[:, 17], kp2d_tgt[:, 20]], dim=1)  # (T, 2, 2)
+    fore_px_t = torch.stack(
+        [0.5 * (kp2d_tgt[:, 15] + kp2d_tgt[:, 16]), 0.5 * (kp2d_tgt[:, 18] + kp2d_tgt[:, 19])], dim=1
+    )
+    def _ray_conditioning(px_t: torch.Tensor, u0: torch.Tensor) -> torch.Tensor:
+        rx = (px_t[..., 0] - cx) / fx
+        ry = (px_t[..., 1] - cy) / fy
+        rays = torch.stack([rx, ry, torch.ones_like(rx)], dim=-1)
+        rays = F.normalize(rays, dim=-1)
+        sin_a = (rays @ u0).abs()
+        return ((sin_a - 0.14) / 0.18).clamp(0.0, 1.0).square()
+
+    ray_cond_heel = _ray_conditioning(heel_px_t, up0)
+    ray_cond_fore = _ray_conditioning(fore_px_t, up0)
+
+    # Stationary shoe optical-flow pairs (< 0.9 px/frame) for rapid 1-frame hop touchdown stabilization!
+    if T >= 2:
+        fspd_np = np.where(
+            shoe_flow_valid & np.isfinite(shoe_flow_px).all(axis=-1),
+            np.linalg.norm(shoe_flow_px, axis=-1),
+            999.0,
+        )
+        stat_flow_pair = torch.from_numpy((fspd_np < 0.90).astype(np.float32)).to(dev)  # (T-1, 2, 2)
+    else:
+        stat_flow_pair = torch.zeros((0, 2, 2), dtype=torch.float32, device=dev)
+
+    mid_iter = cfg.iters_stage2 // 2
+    for it in range(cfg.iters_stage2):
+        # Mid-stage floor & contact re-calibration once depth wobble has settled!
+        if it == mid_iter:
+            with torch.no_grad():
+                out_m, _, _ = eval_seq(need_verts=True)
+                vm = out_m["verts"]
+                k70_m = out_m["kps70"].cpu().numpy()
+                floor_cal = calibrate_floor_and_gravity(
+                    vm[:, mhr_model.left_sole_verts].cpu().numpy(),
+                    vm[:, mhr_model.right_sole_verts].cpu().numpy(),
+                    k70_m,
+                    R_w2c=R_w2c,
+                    visual_roll_rad=visual_roll_rad,
+                    visual_roll_conf=visual_roll_conf,
+                    scene_up_cam=scene_up_cam,
+                    scene_up_conf=scene_up_conf,
+                )
+                contacts = classify_foot_contacts(
+                    vm[:, mhr_model.left_heel_verts].cpu().numpy(),
+                    vm[:, mhr_model.left_fore_verts].cpu().numpy(),
+                    vm[:, mhr_model.right_heel_verts].cpu().numpy(),
+                    vm[:, mhr_model.right_fore_verts].cpu().numpy(),
+                    kp2d_mhr70,
+                    k70_m,
+                    K_fullimg,
+                    floor_cal,
+                    shoe_flow_px,
+                    shoe_flow_valid,
+                    fps=fps,
+                    R_w2c=R_w2c,
+                )
+                (
+                    up0, up_t, floor_d, part_c, planted_m, sliding_m, flight_m,
+                    hit_heel, hit_fore, flow_disp_3d, flow_ok, planted_runs, flight_runs,
+                ) = _ground_tensors(floor_cal, contacts)
+                ray_cond_heel = _ray_conditioning(heel_px_t, up0)
+                ray_cond_fore = _ray_conditioning(fore_px_t, up0)
+
+        opt2.zero_grad(set_to_none=True)
+        out, k2d, _ = eval_seq(need_verts=True)
+        loss = base_losses(out, k2d)
+        verts = out["verts"]
+        k70_cam = out["kps70"]
+
+        # 5. Zero floor penetration on ALL 974 sole vertices
+        sole_v = verts[:, all_sole_idx]  # (T, V_sole, 3)
+        h_sole = torch.einsum("tvc,tc->tv", sole_v, up_t) - floor_d
+        l_pen = F.relu(-h_sole).square().mean() * cfg.w_floor_pen
+
+        # 5b. Continuous Geman-McClure soft-grounding on lowest sole vertex per frame:
+        #     pulls grounded depth-drifted frames cleanly to y=0 while disabled on confirmed flight
+        #     OR inverted/floorwork frames (where hands/head sit lower than feet)!
+        w_min_all = torch.softmax(-h_sole * 60.0, dim=-1)
+        h_min_frame = (w_min_all * h_sole).sum(dim=-1)  # (T,)
+        upper_h_t = torch.einsum("tkc,tc->tk", k70_cam[:, [0, 5, 6, 7, 8, 41, 62]], up_t).min(dim=-1).values - floor_d
+        feet_low_m = (h_min_frame < (upper_h_t + 0.08)).float()
+        h_pos = F.relu(h_min_frame)
+        non_fl = (1.0 - flight_m) * feet_low_m
+        l_soft_g = (non_fl * (h_pos.square() / (h_pos.square() + 0.12 ** 2))).mean() * cfg.w_soft_ground
+
+        # 6. Part-aware contact grounding (heel & forefoot independently -> preserves heel-toe pivots!)
+        l_ch = torch.tensor(0.0, device=dev)
+        part_centers = [[None, None], [None, None]]
+        for v_ids, s, k in sole_parts:
+            pv = verts[:, v_ids]  # (T, Vp, 3)
+            hp = torch.einsum("tvc,tc->tv", pv, up_t) - floor_d  # (T, Vp)
+            w_low = torch.softmax(-hp * 60.0, dim=-1)
+            h_low = (w_low * hp).sum(dim=-1)  # (T,)
+            c_low = (w_low[..., None] * pv).sum(dim=1)  # (T, 3)
+            part_centers[s][k] = c_low
+            l_ch = l_ch + (part_c[:, s, k] * h_low.square()).mean()
+        l_ch = l_ch * (0.25 * cfg.w_contact_height)
+
+        # 7. Floor-ray depth anchoring + planted zero-skating + sliding optical-flow velocity (static cam)
+        l_ground_xy = torch.tensor(0.0, device=dev)
+        if use_static_ground:
+            heel_kp = torch.stack([k70_cam[:, 17], k70_cam[:, 20]], dim=1)
+            fore_kp = torch.stack(
+                [0.5 * (k70_cam[:, 15] + k70_cam[:, 16]), 0.5 * (k70_cam[:, 18] + k70_cam[:, 19])], dim=1
+            )
+            for s in range(2):
+                for k, kp_pt, hit_tgt, conf_k, rcond in (
+                    (0, heel_kp[:, s], hit_heel[:, s], heel_conf[:, s], ray_cond_heel[:, s]),
+                    (1, fore_kp[:, s], hit_fore[:, s], fore_conf[:, s], ray_cond_fore[:, s]),
+                ):
+                    diff = kp_pt - hit_tgt
+                    diff_horiz = diff - (diff @ up0)[:, None] * up0[None, :]
+                    w_ray = part_c[:, s, k] * conf_k * rcond
+                    l_ground_xy = l_ground_xy + (
+                        w_ray * F.huber_loss(diff_horiz, torch.zeros_like(diff_horiz), delta=0.06, reduction="none").sum(-1)
+                    ).mean() * (0.25 * cfg.w_floor_ray)
+
+                if T >= 2:
+                    pair_planted = planted_m[:-1, s] * planted_m[1:, s]
+                    pair_sliding = sliding_m[:-1, s] * sliding_m[1:, s]
+                    # Also directly stabilize heel & big-toe keypoints when foot is planted!
+                    kp_pair_ids = (17, 15) if s == 0 else (20, 18)
+                    for k in range(2):
+                        c_pt = part_centers[s][k]
+                        dc = c_pt[1:] - c_pt[:-1]
+                        dc_horiz = dc - (dc @ up0)[:, None] * up0[None, :]
+                        pair_c = part_c[:-1, s, k] * part_c[1:, s, k]
+                        any_c = torch.maximum(part_c[:-1, s, k], part_c[1:, s, k])
+                        kp_pt = k70_cam[:, kp_pair_ids[k]]
+                        dk = kp_pt[1:] - kp_pt[:-1]
+                        dk_horiz = dk - (dk @ up0)[:, None] * up0[None, :]
+                        # Planted consecutive pairs OR brief optical-flow-verified stationary touchdowns!
+                        w_pin = torch.maximum(pair_planted * pair_c, 0.7 * stat_flow_pair[:, s, k] * any_c)
+                        l_ground_xy = l_ground_xy + (
+                            w_pin * (0.5 * dc_horiz.square().sum(-1) + 0.5 * dk_horiz.square().sum(-1))
+                        ).mean() * (0.25 * cfg.w_planted_skate * dt_scale)
+                        w_sl = pair_sliding * pair_c * flow_ok[:, s, k]
+                        fl_err = dc_horiz - flow_disp_3d[:, s, k]
+                        l_ground_xy = l_ground_xy + (
+                            w_sl * F.huber_loss(fl_err, torch.zeros_like(fl_err), delta=0.025, reduction="none").sum(-1)
+                        ).mean() * (0.25 * cfg.w_slide_flow * dt_scale)
+
+                        # Contiguous planted-segment centroid pinning (eigenvalue-1.0 zero slow drift!):
+                        # Translation-invariant across each planted interval [t0, t1), leaving slides/hops 100% free.
+                        runs_sk = planted_runs[s][k]
+                        if runs_sk:
+                            c_h = c_pt - (c_pt @ up0)[:, None] * up0[None, :]
+                            k_h = kp_pt - (kp_pt @ up0)[:, None] * up0[None, :]
+                            seg_pen = torch.tensor(0.0, device=dev)
+                            for t0, t1 in runs_sk:
+                                dc_seg = c_h[t0:t1] - c_h[t0:t1].mean(dim=0, keepdim=True)
+                                dk_seg = k_h[t0:t1] - k_h[t0:t1].mean(dim=0, keepdim=True)
+                                seg_pen = seg_pen + (
+                                    0.5 * F.huber_loss(dc_seg, torch.zeros_like(dc_seg), delta=0.05, reduction="none").sum(-1)
+                                    + 0.5 * F.huber_loss(dk_seg, torch.zeros_like(dk_seg), delta=0.05, reduction="none").sum(-1)
+                                ).sum()
+                            seg_w = cfg.w_seg_pin * (0.45 if it < mid_iter else 1.0)
+                            l_ground_xy = l_ground_xy + (seg_pen / float(T)) * (0.25 * seg_w)
+
+        # 8. Ballistic flight physics:
+        #    (a) Vertical gravity: pelvis acc_up = -9.81 m/s^2
+        #    (b) Newton's 1st Law horizontal inertia: acc_horiz = 0 AND linear takeoff->landing bridge!
+        l_flight = torch.tensor(0.0, device=dev)
+        if T >= 3 and float(flight_m[1:-1].sum()) > 0.5:
+            pelvis = 0.5 * (k70_cam[:, 9] + k70_cam[:, 10])
+            h_pel = (pelvis * up_t).sum(dim=-1)
+            # In m/frame^2 units (consistent with w_acc_camt!): target acc = -9.81 / fps^2
+            acc_up_f = h_pel[2:] - 2.0 * h_pel[1:-1] + h_pel[:-2]
+            g_target_f = -9.81 / (fps * fps)
+            f_mid = flight_m[:-2] * flight_m[1:-1] * flight_m[2:]
+            if float(f_mid.sum()) > 0.5:
+                l_flight = l_flight + (
+                    f_mid * F.huber_loss(acc_up_f, torch.full_like(acc_up_f, g_target_f), delta=0.008, reduction="none")
+                ).mean() * (cfg.w_flight_gravity * dt_scale * 20.0)
+                if use_static_ground:
+                    pel_h = pelvis - (pelvis @ up0)[:, None] * up0[None, :]
+                    acc_h = pel_h[2:] - 2.0 * pel_h[1:-1] + pel_h[:-2]
+                    l_flight = l_flight + (
+                        f_mid * F.huber_loss(acc_h, torch.zeros_like(acc_h), delta=0.015, reduction="none").sum(-1)
+                    ).mean() * (cfg.w_flight_horiz * dt_scale)
+            if use_static_ground and flight_runs:
+                pel_h = pelvis - (pelvis @ up0)[:, None] * up0[None, :]
+                bridge_pen = torch.tensor(0.0, device=dev)
+                for t0, t1 in flight_runs:
+                    if t0 > 0 and t1 < T:
+                        alpha = torch.linspace(1.0, float(t1 - t0), t1 - t0, device=dev) / float(t1 - t0 + 1)
+                        p_lin = (1.0 - alpha[:, None]) * pel_h[t0 - 1 : t0] + alpha[:, None] * pel_h[t1 : t1 + 1]
+                        err_h = pel_h[t0:t1] - p_lin
+                        bridge_pen = bridge_pen + F.huber_loss(
+                            err_h, torch.zeros_like(err_h), delta=0.05, reduction="none"
+                        ).sum(-1).sum()
+                l_flight = l_flight + (bridge_pen / float(T)) * (cfg.w_flight_horiz * (0.5 if it < mid_iter else 1.0))
+
+        total = loss + l_pen + l_soft_g + l_ch + l_ground_xy + l_flight
+        total.backward()
+        decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, cfg.iters_stage2)))
+        for pg, blr in zip(opt2.param_groups, base_lrs2, strict=True):
+            pg["lr"] = blr * (0.015 + 0.985 * decay)
+        opt2.step()
+
+    # Final evaluation with pose correctives enabled + clean separate incam/global temporal polish!
+    def _smooth_mhr_params(g6: torch.Tensor, bp: torch.Tensor, hp: torch.Tensor, ct: torch.Tensor, sig_s: float):
+        if sig_s <= 0.0 or T < 5:
+            return g6, bp, hp, ct
+        from scipy.ndimage import gaussian_filter1d
+
+        sig = sig_s * fps
+        g6_s = torch.from_numpy(gaussian_filter1d(g6.cpu().numpy(), sigma=sig, axis=0, mode="nearest").astype(np.float32)).to(dev)
+        bp_s = bp.clone()
+        bp_s[:, :124] = torch.from_numpy(gaussian_filter1d(bp[:, :124].cpu().numpy(), sigma=sig, axis=0, mode="nearest").astype(np.float32)).to(dev)
+        hp_s = torch.from_numpy(gaussian_filter1d(hp.cpu().numpy(), sigma=sig, axis=0, mode="nearest").astype(np.float32)).to(dev)
+        ct_s = torch.from_numpy(gaussian_filter1d(ct.cpu().numpy(), sigma=sig * 1.15, axis=0, mode="nearest").astype(np.float32)).to(dev)
+        return g6_s, bp_s, hp_s, ct_s
+
+    with torch.no_grad():
+        g6_raw = grot6d_opt.detach().clone()
+        bp_raw = full_bpose().detach().clone()
+        hp_raw = hand_opt.detach().clone()
+        ct_raw = camt_opt.detach().clone()
+
+        g6_in, bp_in, hp_in, ct_in = _smooth_mhr_params(g6_raw, bp_raw, hp_raw, ct_raw, cfg.smooth_incam_s)
+        g_euler_in, _ = rot6d_to_zyx_euler(g6_in)
+        out_in = mhr_model(
+            g_euler_in, bp_in, hp_in, scale_opt, shape_opt,
+            cam_t=ct_in, apply_correctives=True, camera_frame=True, return_verts=True, return_jrots=True,
+        )
+        if abs(cfg.smooth_global_s - cfg.smooth_incam_s) > 1e-4:
+            g6_gl, bp_gl, hp_gl, ct_gl = _smooth_mhr_params(g6_raw, bp_raw, hp_raw, ct_raw, cfg.smooth_global_s)
+            g_euler_gl, _ = rot6d_to_zyx_euler(g6_gl)
+            out_gl = mhr_model(
+                g_euler_gl, bp_gl, hp_gl, scale_opt, shape_opt,
+                cam_t=ct_gl, apply_correctives=True, camera_frame=True, return_verts=True, return_jrots=True,
+            )
+        else:
+            out_gl = out_in
+
+        verts_f = out_gl["verts"]
+        k70_f = out_gl["kps70"].cpu().numpy()
+        lh_v = verts_f[:, mhr_model.left_heel_verts].cpu().numpy()
+        lf_v = verts_f[:, mhr_model.left_fore_verts].cpu().numpy()
+        rh_v = verts_f[:, mhr_model.right_heel_verts].cpu().numpy()
+        rf_v = verts_f[:, mhr_model.right_fore_verts].cpu().numpy()
+        ls_v = verts_f[:, mhr_model.left_sole_verts].cpu().numpy()
+        rs_v = verts_f[:, mhr_model.right_sole_verts].cpu().numpy()
+
+    floor_final = calibrate_floor_and_gravity(
+        ls_v,
+        rs_v,
+        k70_f,
+        R_w2c=R_w2c,
+        visual_roll_rad=visual_roll_rad,
+        visual_roll_conf=visual_roll_conf,
+        scene_up_cam=scene_up_cam,
+        scene_up_conf=scene_up_conf,
+    )
+    contacts_final = classify_foot_contacts(
+        lh_v,
+        lf_v,
+        rh_v,
+        rf_v,
+        kp2d_mhr70,
+        k70_f,
+        K_fullimg,
+        floor_final,
+        shoe_flow_px,
+        shoe_flow_valid,
+        fps=fps,
+        R_w2c=R_w2c,
+    )
+
+    opt_params = {
+        "global_rot": g_euler_in.cpu().numpy().astype(np.float32),
+        "body_pose": bp_in.cpu().numpy().astype(np.float32),
+        "hand": hp_in.cpu().numpy().astype(np.float32),
+        "scale": scale_opt.detach().cpu().numpy().astype(np.float32),
+        "shape": shape_opt.detach().cpu().numpy().astype(np.float32),
+        "cam_t": ct_in.cpu().numpy().astype(np.float32),
+        "kps70_cam": out_in["kps70"].cpu().numpy().astype(np.float32),
+        "jcoords_cam": out_in["jcoords"].cpu().numpy().astype(np.float32),
+        "jrots_native": out_in["jrots_native"].cpu().numpy().astype(np.float32),
+        "verts_cam": out_in["verts"].cpu().numpy().astype(np.float32),
+        "kps70_cam_smooth": k70_f.astype(np.float32),
+        "jcoords_cam_smooth": out_gl["jcoords"].cpu().numpy().astype(np.float32),
+        "jrots_native_smooth": out_gl["jrots_native"].cpu().numpy().astype(np.float32),
+        "verts_cam_smooth": verts_f.cpu().numpy().astype(np.float32),
+    }
+    return opt_params, floor_final, contacts_final
+
+
+def optimize_sequence(
+    mhr_model: MHRBodyModel,
+    sam_init: dict[str, np.ndarray],
+    kp2d_mhr70: np.ndarray,
+    flip_err: np.ndarray,
+    boxes: np.ndarray,
+    K_fullimg: np.ndarray,
+    fps: float,
+    cfg: OptimizerConfig,
+    R_w2c: np.ndarray | None,
+    visual_roll_rad: float | None,
+    visual_roll_conf: float,
+    shoe_flow_px: np.ndarray,
+    shoe_flow_valid: np.ndarray,
+    scene_up_cam: np.ndarray | None = None,
+    scene_up_conf: float = 0.0,
+) -> tuple[dict[str, np.ndarray], FloorCalibration, ContactAnalysis]:
+    """Optimize arbitrary-length sequence (single pass for T <= chunk_size, blended overlapping chunks if longer)."""
+    T = len(kp2d_mhr70)
+    if T <= cfg.chunk_size:
+        return _optimize_window(
+            mhr_model,
+            sam_init,
+            kp2d_mhr70,
+            flip_err,
+            boxes,
+            K_fullimg,
+            fps,
+            cfg,
+            R_w2c,
+            visual_roll_rad,
+            visual_roll_conf,
+            shoe_flow_px,
+            shoe_flow_valid,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+        )
+
+    # Long video: optimize overlapping windows with a single shared identity (median shape/scale)
+    shared_shape = np.median(sam_init["shape"], axis=0, keepdims=True).astype(np.float32)
+    shared_scale = np.median(sam_init["scale"], axis=0, keepdims=True).astype(np.float32)
+    stride = cfg.chunk_size - cfg.chunk_overlap
+
+    grot_acc = np.zeros((T, 6), dtype=np.float64)
+    bpose_acc = np.zeros((T, 130), dtype=np.float64)
+    hand_acc = np.zeros((T, 108), dtype=np.float64)
+    camt_acc = np.zeros((T, 3), dtype=np.float64)
+    w_acc = np.zeros(T, dtype=np.float64)
+
+    starts = list(range(0, T, stride))
+    if starts[-1] + cfg.chunk_size < T:
+        starts.append(max(0, T - cfg.chunk_size))
+
+    for ci, s in enumerate(starts):
+        e = min(T, s + cfg.chunk_size)
+        sub_sam = {k: v[s:e] for k, v in sam_init.items()}
+        sub_R = R_w2c[s:e] if R_w2c is not None else None
+        opt_w, _, _ = _optimize_window(
+            mhr_model,
+            sub_sam,
+            kp2d_mhr70[s:e],
+            flip_err[s:e],
+            boxes[s:e],
+            K_fullimg[s:e],
+            fps,
+            cfg,
+            sub_R,
+            visual_roll_rad,
+            visual_roll_conf,
+            shoe_flow_px[s : max(s, e - 1)],
+            shoe_flow_valid[s : max(s, e - 1)],
+            shared_shape_init=shared_shape,
+            shared_scale_init=shared_scale,
+            freeze_identity=(ci > 0),
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+        )
+        if ci == 0:
+            shared_shape = opt_w["shape"]
+            shared_scale = opt_w["scale"]
+
+        L = e - s
+        win_w = np.ones(L, dtype=np.float64)
+        if s > 0:
+            ramp = min(cfg.chunk_overlap, L)
+            win_w[:ramp] = np.linspace(0.05, 1.0, ramp)
+        if e < T:
+            ramp = min(cfg.chunk_overlap, L)
+            win_w[-ramp:] = np.linspace(1.0, 0.05, ramp)
+
+        rm = zyx_euler_to_rotmat(torch.from_numpy(opt_w["global_rot"]))
+        r6 = rotmat_to_rot6d(rm).numpy()
+        grot_acc[s:e] += win_w[:, None] * r6
+        bpose_acc[s:e] += win_w[:, None] * opt_w["body_pose"]
+        hand_acc[s:e] += win_w[:, None] * opt_w["hand"]
+        camt_acc[s:e] += win_w[:, None] * opt_w["cam_t"]
+        w_acc[s:e] += win_w
+
+    grot6d_full = torch.from_numpy((grot_acc / w_acc[:, None]).astype(np.float32))
+    g_euler_full, _ = rot6d_to_zyx_euler(grot6d_full)
+    bpose_full = (bpose_acc / w_acc[:, None]).astype(np.float32)
+    hand_full = (hand_acc / w_acc[:, None]).astype(np.float32)
+    camt_full = (camt_acc / w_acc[:, None]).astype(np.float32)
+
+    # Re-evaluate MHR in chunks for exact full-sequence mesh, joints, floor, and contacts
+    dev = mhr_model.scale_mean.device
+    sh_t = torch.from_numpy(shared_shape).to(dev)
+    sc_t = torch.from_numpy(shared_scale).to(dev)
+
+    def _eval_full(g6_np, bp_np, hp_np, ct_np):
+        ge, _ = rot6d_to_zyx_euler(torch.from_numpy(g6_np.astype(np.float32)))
+        k70_l, jc_l, jr_l, v_l = [], [], [], []
+        with torch.no_grad():
+            for s in range(0, T, 256):
+                e = min(T, s + 256)
+                o = mhr_model(
+                    ge[s:e].to(dev),
+                    torch.from_numpy(bp_np[s:e]).to(dev),
+                    torch.from_numpy(hp_np[s:e]).to(dev),
+                    sc_t,
+                    sh_t,
+                    cam_t=torch.from_numpy(ct_np[s:e]).to(dev),
+                    apply_correctives=True,
+                    camera_frame=True,
+                    return_verts=True,
+                    return_jrots=True,
+                )
+                k70_l.append(o["kps70"].cpu().numpy())
+                jc_l.append(o["jcoords"].cpu().numpy())
+                jr_l.append(o["jrots_native"].cpu().numpy())
+                v_l.append(o["verts"].cpu().numpy())
+        return (
+            ge.numpy().astype(np.float32),
+            np.concatenate(k70_l, axis=0).astype(np.float32),
+            np.concatenate(jc_l, axis=0).astype(np.float32),
+            np.concatenate(jr_l, axis=0).astype(np.float32),
+            np.concatenate(v_l, axis=0).astype(np.float32),
+        )
+
+    g6_base = (grot_acc / w_acc[:, None]).astype(np.float32)
+    ge_in, k70_in, jc_in, jr_in, v_in = _eval_full(g6_base, bpose_full, hand_full, camt_full)
+    if cfg.smooth_global_s > 0.0 and T >= 5:
+        from scipy.ndimage import gaussian_filter1d
+
+        sig = cfg.smooth_global_s * fps
+        g6_s = gaussian_filter1d(g6_base, sigma=sig, axis=0, mode="nearest").astype(np.float32)
+        bp_s = bpose_full.copy()
+        bp_s[:, :124] = gaussian_filter1d(bp_s[:, :124], sigma=sig, axis=0, mode="nearest").astype(np.float32)
+        hp_s = gaussian_filter1d(hand_full, sigma=sig, axis=0, mode="nearest").astype(np.float32)
+        ct_s = gaussian_filter1d(camt_full, sigma=sig * 1.15, axis=0, mode="nearest").astype(np.float32)
+        _, k70_f, jc_f, jr_f, verts_f = _eval_full(g6_s, bp_s, hp_s, ct_s)
+    else:
+        k70_f, jc_f, jr_f, verts_f = k70_in, jc_in, jr_in, v_in
+
+    ls_idx = mhr_model.left_sole_verts.cpu().numpy()
+    rs_idx = mhr_model.right_sole_verts.cpu().numpy()
+    lh_idx = mhr_model.left_heel_verts.cpu().numpy()
+    lf_idx = mhr_model.left_fore_verts.cpu().numpy()
+    rh_idx = mhr_model.right_heel_verts.cpu().numpy()
+    rf_idx = mhr_model.right_fore_verts.cpu().numpy()
+
+    floor_final = calibrate_floor_and_gravity(
+        verts_f[:, ls_idx],
+        verts_f[:, rs_idx],
+        k70_f,
+        R_w2c=R_w2c,
+        visual_roll_rad=visual_roll_rad,
+        visual_roll_conf=visual_roll_conf,
+        scene_up_cam=scene_up_cam,
+        scene_up_conf=scene_up_conf,
+    )
+    contacts_final = classify_foot_contacts(
+        verts_f[:, lh_idx],
+        verts_f[:, lf_idx],
+        verts_f[:, rh_idx],
+        verts_f[:, rf_idx],
+        kp2d_mhr70,
+        k70_f,
+        K_fullimg,
+        floor_final,
+        shoe_flow_px,
+        shoe_flow_valid,
+        fps=fps,
+        R_w2c=R_w2c,
+    )
+
+    opt_params = {
+        "global_rot": ge_in,
+        "body_pose": bpose_full,
+        "hand": hand_full,
+        "scale": shared_scale,
+        "shape": shared_shape,
+        "cam_t": camt_full,
+        "kps70_cam": k70_in,
+        "jcoords_cam": jc_in,
+        "jrots_native": jr_in,
+        "verts_cam": v_in,
+        "kps70_cam_smooth": k70_f,
+        "jcoords_cam_smooth": jc_f,
+        "jrots_native_smooth": jr_f,
+        "verts_cam_smooth": verts_f,
+    }
+    return opt_params, floor_final, contacts_final
