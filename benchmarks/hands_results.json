@@ -1,0 +1,346 @@
+{
+  "benchmark": "Expressive Dance Hand Benchmark (Held-Out RTMW-x 42-Keypoint + 3D Wrist-Relative Smoothness)",
+  "total_frames": 900,
+  "aggregate_dev_4clips": {
+    "exmr": {
+      "wrist_px": 14.32,
+      "hand42_abs_px": 19.36,
+      "finger_rel_px": 15.69,
+      "finger_rel_pct": 25.58,
+      "tip_rel_px": 18.9,
+      "finger_rel_acc_mps2": 9.57,
+      "finger_rel_jerk_mps3": 227.32
+    },
+    "sapiens2_raw": {
+      "wrist_px": 5.8,
+      "hand42_abs_px": 11.62,
+      "finger_rel_px": 12.03,
+      "finger_rel_pct": 19.72,
+      "tip_rel_px": 15.47
+    },
+    "mhr_mocap_v10": {
+      "wrist_px": 7.38,
+      "hand42_abs_px": 10.85,
+      "finger_rel_px": 12.64,
+      "finger_rel_pct": 19.75,
+      "tip_rel_px": 14.13,
+      "finger_rel_acc_mps2": 10.58,
+      "finger_rel_jerk_mps3": 306.07
+    },
+    "mhr_mocap_v11": {
+      "wrist_px": 6.81,
+      "hand42_abs_px": 10.89,
+      "finger_rel_px": 11.65,
+      "finger_rel_pct": 18.5,
+      "tip_rel_px": 13.22,
+      "finger_rel_acc_mps2": 8.78,
+      "finger_rel_jerk_mps3": 233.67
+    }
+  },
+  "aggregate_holdout_2clips": {
+    "exmr": {
+      "wrist_px": 11.07,
+      "hand42_abs_px": 18.88,
+      "finger_rel_px": 15.97,
+      "finger_rel_pct": 31.66,
+      "tip_rel_px": 18.93,
+      "finger_rel_acc_mps2": 17.36,
+      "finger_rel_jerk_mps3": 437.1
+    },
+    "sapiens2_raw": {
+      "wrist_px": 4.23,
+      "hand42_abs_px": 12.0,
+      "finger_rel_px": 12.18,
+      "finger_rel_pct": 24.62,
+      "tip_rel_px": 14.25
+    },
+    "mhr_mocap_v11": {
+      "wrist_px": 4.95,
+      "hand42_abs_px": 11.27,
+      "finger_rel_px": 11.43,
+      "finger_rel_pct": 21.96,
+      "tip_rel_px": 12.41,
+      "finger_rel_acc_mps2": 14.21,
+      "finger_rel_jerk_mps3": 388.8
+    }
+  },
+  "aggregate_all_6clips": {
+    "exmr": {
+      "wrist_px": 13.23,
+      "hand42_abs_px": 19.2,
+      "finger_rel_px": 15.78,
+      "finger_rel_pct": 27.61,
+      "tip_rel_px": 18.91,
+      "finger_rel_acc_mps2": 12.16,
+      "finger_rel_jerk_mps3": 297.25
+    },
+    "sapiens2_raw": {
+      "wrist_px": 5.27,
+      "hand42_abs_px": 11.75,
+      "finger_rel_px": 12.08,
+      "finger_rel_pct": 21.35,
+      "tip_rel_px": 15.06
+    },
+    "mhr_mocap_v11": {
+      "wrist_px": 6.19,
+      "hand42_abs_px": 11.02,
+      "finger_rel_px": 11.58,
+      "finger_rel_pct": 19.65,
+      "tip_rel_px": 12.95,
+      "finger_rel_acc_mps2": 10.59,
+      "finger_rel_jerk_mps3": 285.38
+    }
+  },
+  "clips": {
+    "trend_babydoll": {
+      "split": "dev",
+      "frames": 150,
+      "hand_valid_pct_v10": [
+        82.7,
+        82.0
+      ],
+      "hand_valid_pct_v11": [
+        98.7,
+        99.3
+      ],
+      "exmr": {
+        "wrist_px": 14.17,
+        "hand42_abs_px": 16.89,
+        "finger_rel_px": 14.6,
+        "finger_rel_pct": 15.7,
+        "tip_rel_px": 16.85,
+        "finger_rel_acc_mps2": 5.94,
+        "finger_rel_jerk_mps3": 136.2
+      },
+      "sapiens2_raw": {
+        "wrist_px": 5.86,
+        "hand42_abs_px": 9.54,
+        "finger_rel_px": 11.02,
+        "finger_rel_pct": 12.2,
+        "tip_rel_px": 14.97
+      },
+      "mhr_mocap_v10": {
+        "wrist_px": 10.37,
+        "hand42_abs_px": 9.72,
+        "finger_rel_px": 13.92,
+        "finger_rel_pct": 14.36,
+        "tip_rel_px": 14.44,
+        "finger_rel_acc_mps2": 6.7,
+        "finger_rel_jerk_mps3": 196.4
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 8.8,
+        "hand42_abs_px": 10.11,
+        "finger_rel_px": 11.87,
+        "finger_rel_pct": 12.53,
+        "tip_rel_px": 12.36,
+        "finger_rel_acc_mps2": 6.47,
+        "finger_rel_jerk_mps3": 183.2
+      }
+    },
+    "trend_wyw_trend": {
+      "split": "dev",
+      "frames": 150,
+      "hand_valid_pct_v10": [
+        71.3,
+        61.3
+      ],
+      "hand_valid_pct_v11": [
+        90.0,
+        76.0
+      ],
+      "exmr": {
+        "wrist_px": 18.84,
+        "hand42_abs_px": 29.94,
+        "finger_rel_px": 24.73,
+        "finger_rel_pct": 34.94,
+        "tip_rel_px": 30.3,
+        "finger_rel_acc_mps2": 6.6,
+        "finger_rel_jerk_mps3": 140.6
+      },
+      "sapiens2_raw": {
+        "wrist_px": 8.88,
+        "hand42_abs_px": 15.6,
+        "finger_rel_px": 14.5,
+        "finger_rel_pct": 19.88,
+        "tip_rel_px": 19.64
+      },
+      "mhr_mocap_v10": {
+        "wrist_px": 7.62,
+        "hand42_abs_px": 14.77,
+        "finger_rel_px": 14.62,
+        "finger_rel_pct": 21.19,
+        "tip_rel_px": 18.39,
+        "finger_rel_acc_mps2": 8.28,
+        "finger_rel_jerk_mps3": 227.9
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 7.63,
+        "hand42_abs_px": 14.75,
+        "finger_rel_px": 14.31,
+        "finger_rel_pct": 20.85,
+        "tip_rel_px": 18.26,
+        "finger_rel_acc_mps2": 6.05,
+        "finger_rel_jerk_mps3": 146.5
+      }
+    },
+    "trend_aeroplane": {
+      "split": "dev",
+      "frames": 150,
+      "hand_valid_pct_v10": [
+        74.0,
+        71.3
+      ],
+      "hand_valid_pct_v11": [
+        94.0,
+        95.3
+      ],
+      "exmr": {
+        "wrist_px": 14.94,
+        "hand42_abs_px": 19.37,
+        "finger_rel_px": 14.35,
+        "finger_rel_pct": 21.0,
+        "tip_rel_px": 18.12,
+        "finger_rel_acc_mps2": 13.58,
+        "finger_rel_jerk_mps3": 330.6
+      },
+      "sapiens2_raw": {
+        "wrist_px": 5.46,
+        "hand42_abs_px": 10.44,
+        "finger_rel_px": 12.34,
+        "finger_rel_pct": 17.35,
+        "tip_rel_px": 15.02
+      },
+      "mhr_mocap_v10": {
+        "wrist_px": 8.34,
+        "hand42_abs_px": 11.33,
+        "finger_rel_px": 14.47,
+        "finger_rel_pct": 19.79,
+        "tip_rel_px": 15.32,
+        "finger_rel_acc_mps2": 13.54,
+        "finger_rel_jerk_mps3": 395.7
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 7.89,
+        "hand42_abs_px": 11.07,
+        "finger_rel_px": 13.12,
+        "finger_rel_pct": 18.05,
+        "tip_rel_px": 14.11,
+        "finger_rel_acc_mps2": 11.92,
+        "finger_rel_jerk_mps3": 321.4
+      }
+    },
+    "trend_beat_it": {
+      "split": "dev",
+      "frames": 150,
+      "hand_valid_pct_v10": [
+        57.3,
+        48.0
+      ],
+      "hand_valid_pct_v11": [
+        88.0,
+        73.3
+      ],
+      "exmr": {
+        "wrist_px": 9.33,
+        "hand42_abs_px": 11.24,
+        "finger_rel_px": 9.06,
+        "finger_rel_pct": 30.67,
+        "tip_rel_px": 10.32,
+        "finger_rel_acc_mps2": 12.15,
+        "finger_rel_jerk_mps3": 301.9
+      },
+      "sapiens2_raw": {
+        "wrist_px": 2.98,
+        "hand42_abs_px": 10.89,
+        "finger_rel_px": 10.25,
+        "finger_rel_pct": 29.44,
+        "tip_rel_px": 12.27
+      },
+      "mhr_mocap_v10": {
+        "wrist_px": 3.19,
+        "hand42_abs_px": 7.56,
+        "finger_rel_px": 7.54,
+        "finger_rel_pct": 23.66,
+        "tip_rel_px": 8.39,
+        "finger_rel_acc_mps2": 13.8,
+        "finger_rel_jerk_mps3": 404.3
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 2.92,
+        "hand42_abs_px": 7.63,
+        "finger_rel_px": 7.32,
+        "finger_rel_pct": 22.57,
+        "tip_rel_px": 8.16,
+        "finger_rel_acc_mps2": 10.68,
+        "finger_rel_jerk_mps3": 283.6
+      }
+    },
+    "trend_mi_chico": {
+      "split": "holdout",
+      "frames": 150,
+      "hand_valid_pct_v11": [
+        94.0,
+        98.7
+      ],
+      "exmr": {
+        "wrist_px": 8.55,
+        "hand42_abs_px": 15.28,
+        "finger_rel_px": 13.48,
+        "finger_rel_pct": 27.69,
+        "tip_rel_px": 17.5,
+        "finger_rel_acc_mps2": 19.06,
+        "finger_rel_jerk_mps3": 477.8
+      },
+      "sapiens2_raw": {
+        "wrist_px": 4.6,
+        "hand42_abs_px": 10.89,
+        "finger_rel_px": 10.81,
+        "finger_rel_pct": 23.67,
+        "tip_rel_px": 13.65
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 4.59,
+        "hand42_abs_px": 9.12,
+        "finger_rel_px": 8.94,
+        "finger_rel_pct": 18.87,
+        "tip_rel_px": 10.5,
+        "finger_rel_acc_mps2": 14.7,
+        "finger_rel_jerk_mps3": 395.5
+      }
+    },
+    "trend_swim": {
+      "split": "holdout",
+      "frames": 150,
+      "hand_valid_pct_v11": [
+        92.0,
+        95.3
+      ],
+      "exmr": {
+        "wrist_px": 13.58,
+        "hand42_abs_px": 22.47,
+        "finger_rel_px": 18.47,
+        "finger_rel_pct": 35.64,
+        "tip_rel_px": 20.36,
+        "finger_rel_acc_mps2": 15.66,
+        "finger_rel_jerk_mps3": 396.4
+      },
+      "sapiens2_raw": {
+        "wrist_px": 3.86,
+        "hand42_abs_px": 13.12,
+        "finger_rel_px": 13.54,
+        "finger_rel_pct": 25.57,
+        "tip_rel_px": 14.84
+      },
+      "mhr_mocap_v11": {
+        "wrist_px": 5.31,
+        "hand42_abs_px": 13.43,
+        "finger_rel_px": 13.92,
+        "finger_rel_pct": 25.05,
+        "tip_rel_px": 14.33,
+        "finger_rel_acc_mps2": 13.72,
+        "finger_rel_jerk_mps3": 382.1
+      }
+    }
+  }
+}

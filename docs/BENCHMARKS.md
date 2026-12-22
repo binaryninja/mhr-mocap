@@ -1,9 +1,10 @@
-# `mhr-mocap` v1.0.0 — Full Benchmark Report
+# `mhr-mocap` v1.1.0 — Full Benchmark Report
 
 All 3D GT metrics below are computed by [`benchmarks/metrics3d.py`](../benchmarks/metrics3d.py) with raw per-clip results preserved in:
 - [`benchmarks/aistpp_results.json`](../benchmarks/aistpp_results.json)
 - [`benchmarks/aspset510_results.json`](../benchmarks/aspset510_results.json)
 - [`benchmarks/aspset510_holdout_results.json`](../benchmarks/aspset510_holdout_results.json)
+- [`benchmarks/hands_results.json`](../benchmarks/hands_results.json)
 
 ---
 
@@ -115,7 +116,36 @@ Visual comparisons of `Running Man`, `Spongebob Shuffle Hop`, and `Aeroplane` ar
 
 ---
 
-## 5. Solver Evolution (`v1 → v5`)
+## 5. Expressive Hand Articulation Benchmark vs ExMR (6 Clips, 900 Frames)
+
+Evaluated across all **42 hand keypoints** (2 wrists + 40 finger joints) using 100% held-out **RTMW-x** (`finger_rel` subtracts wrist offset to isolate pure wrist orientation + finger articulation) and **wrist-relative 3D finger acceleration & jerk**. Split into 4 dev clips (`600 f`) and **2 strictly unseen holdout clips** (`300 f`: `trend_mi_chico`, `trend_swim`). Raw JSON: [`benchmarks/hands_results.json`](../benchmarks/hands_results.json).
+
+| Clip (Split, Frames) | SAM3DB `hand_valid` v1.0 → v1.1 | Hand-42 Abs (px ↓) ExMR → **`v1.1`** | Wrist (px ↓) ExMR → **`v1.1`** | Finger-Rel (px ↓) ExMR → **`v1.1`** | Tip-Rel (px ↓) ExMR → **`v1.1`** | 3D Acc (m/s² ↓) ExMR → **`v1.1`** |
+|---|---:|---:|---:|---:|---:|---:|
+| `trend_babydoll` (Dev, 150) | 82.4% → **99.0%** | 16.89 → **10.11** | 14.17 → **8.80** | 14.60 → **11.87** | 16.85 → **12.36** | **5.94** → 6.47 |
+| `trend_wyw_trend` (Dev, 150) | 66.3% → **83.0%** | 29.94 → **14.75** | 18.84 → **7.63** | 24.73 → **14.31** | 30.30 → **18.26** | 6.60 → **6.05** |
+| `trend_aeroplane` (Dev, 150) | 72.7% → **94.7%** | 19.37 → **11.07** | 14.94 → **7.89** | 14.35 → **13.12** | 18.12 → **14.11** | 13.58 → **11.92** |
+| `trend_beat_it` (Dev, 150) | 52.7% → **80.7%** | 11.24 → **7.63** | 9.33 → **2.92** | 9.06 → **7.32** | 10.32 → **8.16** | 12.15 → **10.68** |
+| `trend_mi_chico` (**Unseen**, 150) | **96.4%** | 15.28 → **9.12** | 8.55 → **4.59** | 13.48 → **8.94** | 17.50 → **10.50** | 19.06 → **14.70** |
+| `trend_swim` (**Unseen**, 150) | **93.7%** | 22.47 → **13.43** | 13.58 → **5.31** | 18.47 → **13.92** | 20.36 → **14.33** | 15.66 → **13.72** |
+| **Combined 6-Clip Mean (900 f)** | **91.2%** | **19.20 → 11.02 (-43%)** | **13.23 → 6.19 (-53%)** | **15.78 → 11.58 (-27%)** | **18.91 → 12.95 (-32%)** | **12.16 → 10.59 (-13%)** |
+
+### AIST++ `pose_test` 3D GT Regression Check (v1.0 → v1.1, 2,635 Frames, `knownK`)
+
+| Metric | v1.0 | **v1.1** | Delta |
+|---|---:|---:|---:|
+| `MPJPE₁₇` (mm) | 75.85 | 75.89 | +0.04 mm |
+| `PA-MPJPE₁₇` (mm) | 32.11 | 32.14 | +0.03 mm |
+| `Wrists MPJPE` (mm) | 87.03 | **86.93** | **-0.10 mm** |
+| `W-MPJPE₁₀₀` (mm) | 84.29 | **84.25** | **-0.04 mm** |
+| `WA-MPJPE₁₀₀` (mm) | 68.18 | 68.22 | +0.04 mm |
+| `RTE` (%) | 1.65% | 1.65% | 0.00% |
+| `World ACC` (m/s²) | 5.48 | 5.49 | +0.01 |
+| `Floor Tilt` (°) | 0.92° | 0.92° | 0.00° |
+
+---
+
+## 6. Solver Evolution (`v1 → v5 / v1.1`)
 
 | Version | Key Algorithmic Addition | AIST++ `knownK` W100 / PA / Tilt | AIST++ `autoK`/`defK` W100 / RTE | ASPset Dev (12c) `knownK` W100 / WA100 | ASPset Dev (12c) `autoK`/`defK` W100 / WA100 | Real Dance Skate (6c) |
 |---|---|---|---|---|---|---|

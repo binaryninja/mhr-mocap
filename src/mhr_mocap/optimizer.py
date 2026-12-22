@@ -34,6 +34,7 @@ from mhr_mocap.mhr_model import MHRBodyModel, rot6d_to_zyx_euler, rotmat_to_rot6
 class OptimizerConfig:
     iters_stage1: int = 110
     iters_stage2: int = 130
+    iters_stage3: int = 80  # Dedicated Stage-C hand & wrist polish (body/legs/feet 100% frozen)
     chunk_size: int = 512  # sequences longer than this use overlapping windows
     chunk_overlap: int = 32
     static_cam: bool = True
@@ -69,6 +70,17 @@ class OptimizerConfig:
     w_slide_flow: float = 1200.0
     w_flight_gravity: float = 250.0
     w_flight_horiz: float = 1200.0  # Newton's 1st Law horizontal ballistic inertia in flight!
+    # Stage-3 dedicated hand & wrist optimization (physically balanced across dimensionless 2D GMOF & metric m^2 3D terms!)
+    w_hand_2d_abs: float = 800.0
+    w_hand_2d_rel: float = 900.0
+    w_hand_2d_bone: float = 650.0
+    w_hand_3d: float = 12000.0
+    w_hand_3d_z_mult: float = 3.5
+    w_hand_acc_3d: float = 70000.0
+    w_hand_jerk_3d: float = 65000.0
+    w_hand_vel_z: float = 9000.0
+    w_hand_acc_wrist: float = 110.0
+    w_hand_acc_param: float = 75.0
     # Denoising sigma (seconds) applied ONLY to the raw per-frame SAM 3D Body PRIOR targets (never blurs 2D!)
     prior_denoise_s: float = 0.055
     # Separate matched zero-phase polish: incam stays crisp (~0.5 frame) for sharp 2D alignment,
@@ -76,6 +88,112 @@ class OptimizerConfig:
     # camera-world gravity spread stays < 0.5 deg (3-5x tighter than ExMR)!
     smooth_incam_s: float = 0.016
     smooth_global_s: float = 0.040
+
+
+# MHR body_pose indices for forearm pronation/supination twist + 2-DOF wrist flexion/deviation:
+# Right: [31=r_lowarm_twist, 32=r_wrist_ry, 33=r_wrist_rz]
+# Left : [41=l_lowarm_twist, 42=l_wrist_ry, 43=l_wrist_rz]
+WRIST_BODY_IDXS: tuple[int, ...] = (31, 32, 33, 41, 42, 43)
+
+# MHR-70 finger indices & 20 adjacent bone (parent, child) pairs per side
+_L_WRIST_IDX = 62
+_R_WRIST_IDX = 41
+_L_FINGER_IDXS = tuple(range(42, 62))
+_R_FINGER_IDXS = tuple(range(21, 41))
+_L_HAND_BONES: tuple[tuple[int, int], ...] = (
+    (62, 45), (45, 44), (44, 43), (43, 42),  # left thumb
+    (62, 49), (49, 48), (48, 47), (47, 46),  # left index
+    (62, 53), (53, 52), (52, 51), (51, 50),  # left middle
+    (62, 57), (57, 56), (56, 55), (55, 54),  # left ring
+    (62, 61), (61, 60), (60, 59), (59, 58),  # left pinky
+)
+_R_HAND_BONES: tuple[tuple[int, int], ...] = (
+    (41, 24), (24, 23), (23, 22), (22, 21),  # right thumb
+    (41, 28), (28, 27), (27, 26), (26, 25),  # right index
+    (41, 32), (32, 31), (31, 30), (30, 29),  # right middle
+    (41, 36), (36, 35), (35, 34), (34, 33),  # right ring
+    (41, 40), (40, 39), (39, 38), (38, 37),  # right pinky
+)
+# Per-finger role emphasis across local index 0..19 (0,4,8,12,16 are tips; 3,7,11,15,19 are MCP knuckles)
+_FINGER_ROLE_20 = tuple(
+    1.35 if (i % 4 == 0) else (1.15 if (i % 4 == 3) else 1.0) for i in range(20)
+)
+
+
+def interpolate_invalid_frames(arr: np.ndarray, valid: np.ndarray) -> np.ndarray:
+    """Linearly interpolate invalid frames along axis 0 from nearest valid frames (holding endpoints)."""
+    out = np.asarray(arr, dtype=np.float32).copy()
+    mask = np.asarray(valid, dtype=bool).reshape(-1)
+    T = len(out)
+    if T <= 1 or mask.all() or not mask.any():
+        return out
+    t_all = np.arange(T, dtype=np.float64)
+    t_ok = t_all[mask]
+    flat = out.reshape(T, -1)
+    for c in range(flat.shape[1]):
+        flat[:, c] = np.interp(t_all, t_ok, flat[mask, c])
+    return flat.reshape(out.shape)
+
+
+def _compute_hand_scales_and_weights(
+    kp2d_tgt: torch.Tensor,
+    kp2d_conf: torch.Tensor,
+    flip_err: torch.Tensor,
+    bbox_h: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute per-hand pixel scales (T, 2) and Flip-TTA + outlier-gated finger weights (T, 20) per side."""
+    dev = kp2d_tgt.device
+    role20 = torch.tensor(_FINGER_ROLE_20, device=dev, dtype=torch.float32)
+
+    hand_scales = []
+    finger_weights = []
+    wrist_ok_list = []
+    for f_idxs, w_idx, mcp_idx, tip_idx in (
+        (_L_FINGER_IDXS, _L_WRIST_IDX, 53, 50),  # left hand: middle MCP=53, middle tip=50
+        (_R_FINGER_IDXS, _R_WRIST_IDX, 32, 29),  # right hand: middle MCP=32, middle tip=29
+    ):
+        w_xy = kp2d_tgt[:, w_idx]  # (T, 2)
+        w_c = kp2d_conf[:, w_idx]
+        w_fe = flip_err[:, w_idx]
+        f_xy = kp2d_tgt[:, list(f_idxs)]  # (T, 20, 2)
+        f_c = kp2d_conf[:, list(f_idxs)]
+        f_fe = flip_err[:, list(f_idxs)]
+
+        # Estimate hand pixel span robustly even when fingers curl into a fist
+        d_mcp = (kp2d_tgt[:, mcp_idx] - w_xy).norm(dim=-1) * 2.1
+        d_tip = (kp2d_tgt[:, tip_idx] - w_xy).norm(dim=-1)
+        raw_span = torch.maximum(d_mcp, d_tip)
+        # Fallback to ~11% of body height where wrist/middle keypoints have low confidence
+        fallback = (0.11 * bbox_h).clamp(min=36.0)
+        good_span = (w_c > 0.30) & (kp2d_conf[:, mcp_idx] > 0.30) & (w_fe < 25.0) & (flip_err[:, mcp_idx] < 25.0)
+        span = torch.where(good_span, raw_span, fallback).clamp(min=36.0)
+        # Smooth hand span temporally via median over valid frames (prevents fist-curl scale collapse)
+        if good_span.sum() >= 3:
+            med_span = span[good_span].median()
+            span = span.clamp(min=float(med_span * 0.65), max=float(med_span * 1.65))
+
+        # Hand-scale Flip-TTA epistemic agreement (sigma = 0.20 * hand_sz, min 6 px)
+        sig_flip = (0.20 * span).clamp(min=6.0)
+        w_agree = torch.exp(-((w_fe / sig_flip) ** 2))
+        w_valid = torch.where(w_c > 0.25, w_c.clamp(0.0, 1.0), torch.zeros_like(w_c)) * w_agree
+
+        f_base = torch.where(f_c > 0.28, f_c.clamp(0.0, 1.0).square(), torch.zeros_like(f_c))
+        f_agree = torch.exp(-((f_fe / sig_flip[:, None]) ** 2))
+        # Spatial cross-body guard: reject finger detections > 2.6 * hand_span away from wrist
+        f_dist = (f_xy - w_xy[:, None, :]).norm(dim=-1)
+        f_near = torch.where((w_valid > 0.15)[:, None], (f_dist < (2.6 * span[:, None])).float(), torch.ones_like(f_dist))
+
+        fw = f_base * f_agree * f_near * w_valid[:, None] * role20[None, :]
+        hand_scales.append(span)
+        finger_weights.append(fw)
+        wrist_ok_list.append(w_valid)
+
+    return (
+        torch.stack(hand_scales, dim=1),  # (T, 2)
+        finger_weights[0],  # (T, 20) left
+        finger_weights[1],  # (T, 20) right
+        torch.stack(wrist_ok_list, dim=1),  # (T, 2)
+    )
 
 
 def _gmof(res: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -107,7 +225,7 @@ def _keypoint_weights(
     role[5:13] = 1.25  # torso + knees + elbows
     role[13:15] = 2.0  # ankles
     role[15:21] = 2.4  # big/small toes + heels (critical for foot articulation!)
-    role[[41, 62]] = 1.8  # wrists
+    role[[41, 62]] = 2.4  # wrists (sharper wrist alignment for both arms and hands)
     role[21:41] = 0.45  # right fingers
     role[42:62] = 0.45  # left fingers
     role[63:69] = 0.70  # anatomical elbow/shoulder surface landmarks (extra twist cues!)
@@ -149,7 +267,19 @@ def _optimize_window(
     grot_mat_init = zyx_euler_to_rotmat(grot_euler_init)
     grot6d_init = rotmat_to_rot6d(grot_mat_init)
     bpose_init = torch.from_numpy(sam_init["body_pose"].astype(np.float32)).to(dev)
-    hand_init = torch.from_numpy(sam_init["hand"].astype(np.float32)).to(dev)
+    hand_raw_np = sam_init["hand"].astype(np.float32)
+    hand_valid_np = (
+        np.asarray(sam_init["hand_valid"], dtype=bool)
+        if "hand_valid" in sam_init
+        else np.ones((T, 2), dtype=bool)
+    )
+    # Validity-interpolated hand initialization & priors: invalid/blurry body-only frames
+    # are smoothly bridged from valid high-res hand-decoder frames rather than polluting them!
+    hand_clean_np = hand_raw_np.copy()
+    hand_clean_np[:, :54] = interpolate_invalid_frames(hand_raw_np[:, :54], hand_valid_np[:, 0])
+    hand_clean_np[:, 54:] = interpolate_invalid_frames(hand_raw_np[:, 54:], hand_valid_np[:, 1])
+    hand_init = torch.from_numpy(hand_clean_np).to(dev)
+    hand_valid_w = torch.from_numpy(np.where(hand_valid_np, 1.0, 0.15).astype(np.float32)).to(dev)  # (T, 2)
     camt_raw_np = sam_init["pred_cam_t"].astype(np.float32).copy()
     if cfg.prior_denoise_s > 0.0 and T >= 5:
         from scipy.ndimage import gaussian_filter1d
@@ -166,8 +296,15 @@ def _optimize_window(
     # so the prior anchors out-of-plane 3D depth cleanly WITHOUT injecting 50 m/s^2 per-frame depth jitter!
     k3d_raw = sam_init["pred_keypoints_3d"].astype(np.float32)
     k3d_rel_np = k3d_raw - 0.5 * (k3d_raw[:, 9:10] + k3d_raw[:, 10:11])
+    # Wrist-relative 3D finger priors (interpolated across invalid hand frames before denoising!)
+    k3d_lf_rel_np = interpolate_invalid_frames(
+        k3d_raw[:, list(_L_FINGER_IDXS)] - k3d_raw[:, _L_WRIST_IDX : _L_WRIST_IDX + 1], hand_valid_np[:, 0]
+    )
+    k3d_rf_rel_np = interpolate_invalid_frames(
+        k3d_raw[:, list(_R_FINGER_IDXS)] - k3d_raw[:, _R_WRIST_IDX : _R_WRIST_IDX + 1], hand_valid_np[:, 1]
+    )
     bpose_np = sam_init["body_pose"].astype(np.float32)
-    hand_np = sam_init["hand"].astype(np.float32)
+    hand_np = hand_clean_np
     if cfg.prior_denoise_s > 0.0 and T >= 5:
         from scipy.ndimage import gaussian_filter1d
 
@@ -175,12 +312,16 @@ def _optimize_window(
         k3d_rel_prior_np = k3d_rel_np.copy()
         k3d_rel_prior_np[..., :2] = gaussian_filter1d(k3d_rel_np[..., :2], sigma=psig * 0.65, axis=0, mode="nearest")
         k3d_rel_prior_np[..., 2] = gaussian_filter1d(k3d_rel_np[..., 2], sigma=psig * 1.4, axis=0, mode="nearest")
+        k3d_lf_rel_np = gaussian_filter1d(k3d_lf_rel_np, sigma=psig * 0.85, axis=0, mode="nearest")
+        k3d_rf_rel_np = gaussian_filter1d(k3d_rf_rel_np, sigma=psig * 0.85, axis=0, mode="nearest")
         bpose_prior_np = gaussian_filter1d(bpose_np, sigma=psig, axis=0, mode="nearest")
-        hand_prior_np = gaussian_filter1d(hand_np, sigma=psig, axis=0, mode="nearest")
+        hand_prior_np = gaussian_filter1d(hand_np, sigma=psig * 0.85, axis=0, mode="nearest")
     else:
         k3d_rel_prior_np, bpose_prior_np, hand_prior_np = k3d_rel_np, bpose_np, hand_np
 
     k3d_prior_rel = torch.from_numpy(k3d_rel_prior_np.astype(np.float32)).to(dev)
+    k3d_lf_prior = torch.from_numpy(k3d_lf_rel_np.astype(np.float32)).to(dev)  # (T, 20, 3)
+    k3d_rf_prior = torch.from_numpy(k3d_rf_rel_np.astype(np.float32)).to(dev)  # (T, 20, 3)
     bpose_rot_prior = torch.from_numpy(bpose_prior_np[:, :124].astype(np.float32)).to(dev)
     hand_prior = torch.from_numpy(hand_prior_np.astype(np.float32)).to(dev)
 
@@ -190,6 +331,11 @@ def _optimize_window(
     flip_err_t = torch.from_numpy(flip_err.astype(np.float32)).to(dev)
     bbox_h = torch.from_numpy((boxes[:, 3] - boxes[:, 1]).astype(np.float32)).to(dev).clamp(min=32.0)
     w2d = _keypoint_weights(kp2d_conf, flip_err_t, bbox_h, dev)
+    hand_scales_t, w_lf20, w_rf20, _ = _compute_hand_scales_and_weights(kp2d_tgt, kp2d_conf, flip_err_t, bbox_h)
+
+    # Scale prior weights: slightly softer on hand scales (indices 8=r_hands, 9=l_hands) so Stage A fits palm size
+    scale_prior_w = torch.ones((1, scale_init.shape[1]), device=dev, dtype=torch.float32)
+    scale_prior_w[:, [8, 9]] = 0.35
 
     # Adaptive inversion reliability guard: on strongly inverted/upside-down poses (e.g. breakdance freezes),
     # 2D pose detectors occasionally swap left/right limbs; smoothly attenuate w2d (0.40x..1.0x) so
@@ -259,7 +405,7 @@ def _optimize_window(
         k70_rel = k70_cam - 0.5 * (k70_cam[:, 9:10] + k70_cam[:, 10:11])
         l_3d_xy = (
             F.huber_loss(k70_rel[:, :21, :2], k3d_prior_rel[:, :21, :2], delta=0.05)
-            + 0.5 * F.huber_loss(k70_rel[:, [41, 62], :2], k3d_prior_rel[:, [41, 62], :2], delta=0.05)
+            + 0.18 * F.huber_loss(k70_rel[:, [41, 62], :2], k3d_prior_rel[:, [41, 62], :2], delta=0.05)
         )
         l_3d_z = (
             F.huber_loss(k70_rel[:, :21, 2], k3d_prior_rel[:, :21, 2], delta=0.04)
@@ -267,13 +413,19 @@ def _optimize_window(
         ) * cfg.w_prior_3d_z_mult
         l_3d = (l_3d_xy + l_3d_z) * cfg.w_prior_3d
 
-        # 3. Pose, hand, shape, scale priors (anchored to denoised SAM 3D prior) & anatomical limits
+        # 3. Pose, hand (validity-weighted per side), shape, scale priors & anatomical limits
         l_pose = F.huber_loss(bpose_rot_opt, bpose_rot_prior, delta=0.35) * cfg.w_prior_pose
         l_pose = l_pose + (bpose_trans_opt - bpose_trans_init).square().mean() * 250.0
-        l_hand = F.huber_loss(hand_opt, hand_prior, delta=0.35) * cfg.w_prior_hand
+        l_hand_l = (
+            hand_valid_w[:, 0:1] * F.huber_loss(hand_opt[:, :54], hand_prior[:, :54], delta=0.35, reduction="none")
+        ).mean()
+        l_hand_r = (
+            hand_valid_w[:, 1:2] * F.huber_loss(hand_opt[:, 54:], hand_prior[:, 54:], delta=0.35, reduction="none")
+        ).mean()
+        l_hand = 0.5 * (l_hand_l + l_hand_r) * cfg.w_prior_hand
         l_id = (
             (shape_opt - shape_init).square().mean() * cfg.w_prior_shape
-            + (scale_opt - scale_init).square().mean() * cfg.w_prior_scale
+            + (scale_prior_w * (scale_opt - scale_init).square()).mean() * cfg.w_prior_scale
         )
         l_lim = mhr_model.limit_loss(out["model_params"]) * cfg.w_limits
 
@@ -678,6 +830,163 @@ def _optimize_window(
         for pg, blr in zip(opt2.param_groups, base_lrs2, strict=True):
             pg["lr"] = blr * (0.015 + 0.985 * decay)
         opt2.step()
+
+    # ---- STAGE C: Dedicated Hand & Wrist Polish (Body, Legs, Feet, & World Trajectory 100% Frozen!) ----
+    # Optimizes ONLY the 6 forearm-twist/wrist DOFs (r/l lowarm_twist, wrist_ry, wrist_rz) and 108 finger DOFs
+    # using hand-scale normalized 2D wrist-relative finger positions & phalanx bone vectors, validity-weighted
+    # anisotropic 3D finger priors, all 54 MHR anatomical finger limits, and 3D finger smoothness!
+    if cfg.iters_stage3 > 0:
+        wrist_idxs_t = torch.tensor(WRIST_BODY_IDXS, device=dev, dtype=torch.long)
+        g_euler_frozen, _ = rot6d_to_zyx_euler(grot6d_opt.detach())
+        bp_frozen = full_bpose().detach().clone()
+        sc_frozen = scale_opt.detach()
+        sh_frozen = shape_opt.detach()
+        ct_frozen = camt_opt.detach()
+
+        wrist_init_c = bp_frozen[:, wrist_idxs_t].clone()
+        wrist_opt = wrist_init_c.clone().requires_grad_(True)
+        hand_c_opt = hand_opt.detach().clone().requires_grad_(True)
+        pg3 = [
+            {"params": [wrist_opt], "lr": 0.024},
+            {"params": [hand_c_opt], "lr": 0.026},
+        ]
+        base_lrs3 = [pg["lr"] for pg in pg3]
+        opt3 = torch.optim.Adam(pg3)
+
+        lf_idx_l = list(_L_FINGER_IDXS)
+        rf_idx_l = list(_R_FINGER_IDXS)
+        lb_p = [p for p, _ in _L_HAND_BONES]
+        lb_c = [c for _, c in _L_HAND_BONES]
+        rb_p = [p for p, _ in _R_HAND_BONES]
+        rb_c = [c for _, c in _R_HAND_BONES]
+
+        # Precompute per-bone 2D weights (min of parent & child hand-scale weights)
+        w_l_all = torch.cat([w_lf20, torch.ones((T, 1), device=dev)], dim=1)  # local 0..19=42..61, 20=wrist(62)
+        w_r_all = torch.cat([w_rf20, torch.ones((T, 1), device=dev)], dim=1)  # local 0..19=21..40, 20=wrist(41)
+        lb_w = torch.minimum(
+            w_l_all[:, [p - 42 for p in lb_p]],
+            w_l_all[:, [c - 42 for c in lb_c]],
+        )  # (T, 20)
+        rb_w = torch.minimum(
+            w_r_all[:, [p - 21 for p in rb_p]],
+            w_r_all[:, [c - 21 for c in rb_c]],
+        )  # (T, 20)
+
+        tgt_l_abs = kp2d_tgt[:, lf_idx_l] / hand_scales_t[:, 0:1, None]
+        tgt_r_abs = kp2d_tgt[:, rf_idx_l] / hand_scales_t[:, 1:2, None]
+        tgt_l_rel = (kp2d_tgt[:, lf_idx_l] - kp2d_tgt[:, _L_WRIST_IDX : _L_WRIST_IDX + 1]) / hand_scales_t[:, 0:1, None]
+        tgt_r_rel = (kp2d_tgt[:, rf_idx_l] - kp2d_tgt[:, _R_WRIST_IDX : _R_WRIST_IDX + 1]) / hand_scales_t[:, 1:2, None]
+        tgt_lb = (kp2d_tgt[:, lb_c] - kp2d_tgt[:, lb_p]) / hand_scales_t[:, 0:1, None]
+        tgt_rb = (kp2d_tgt[:, rb_c] - kp2d_tgt[:, rb_p]) / hand_scales_t[:, 1:2, None]
+
+        for it in range(cfg.iters_stage3):
+            opt3.zero_grad(set_to_none=True)
+            bp_c = bp_frozen.clone()
+            bp_c[:, wrist_idxs_t] = wrist_opt
+            out_c = mhr_model(
+                g_euler_frozen,
+                bp_c,
+                hand_c_opt,
+                sc_frozen,
+                sh_frozen,
+                cam_t=ct_frozen,
+                apply_correctives=False,
+                camera_frame=True,
+                return_verts=False,
+                return_jrots=False,
+            )
+            k70_c = out_c["kps70"]
+            z_safe = k70_c[..., 2].clamp(min=0.25)
+            k2d_c = torch.stack([fx * k70_c[..., 0] / z_safe + cx, fy * k70_c[..., 1] / z_safe + cy], dim=-1)
+
+            # 1a. Hand-scale absolute 2D finger reprojection (lands fingertips directly onto image pixels!)
+            pred_l_abs = k2d_c[:, lf_idx_l] / hand_scales_t[:, 0:1, None]
+            pred_r_abs = k2d_c[:, rf_idx_l] / hand_scales_t[:, 1:2, None]
+            l_h2d_abs = 0.5 * (
+                (w_lf20 * _gmof(pred_l_abs - tgt_l_abs, 0.16)).mean()
+                + (w_rf20 * _gmof(pred_r_abs - tgt_r_abs, 0.16)).mean()
+            ) * cfg.w_hand_2d_abs
+
+            # 1b. Hand-scale wrist-relative 2D finger reprojection (locks wrist orientation & relative hand shape!)
+            pred_l_rel = (k2d_c[:, lf_idx_l] - k2d_c[:, _L_WRIST_IDX : _L_WRIST_IDX + 1]) / hand_scales_t[:, 0:1, None]
+            pred_r_rel = (k2d_c[:, rf_idx_l] - k2d_c[:, _R_WRIST_IDX : _R_WRIST_IDX + 1]) / hand_scales_t[:, 1:2, None]
+            l_h2d_rel = 0.5 * (
+                (w_lf20 * _gmof(pred_l_rel - tgt_l_rel, 0.14)).mean()
+                + (w_rf20 * _gmof(pred_r_rel - tgt_r_rel, 0.14)).mean()
+            ) * cfg.w_hand_2d_rel
+
+            # 2. Hand-scale 2D finger phalanx bone vectors (locks exact curls, spreads & thumb opposition!)
+            pred_lb = (k2d_c[:, lb_c] - k2d_c[:, lb_p]) / hand_scales_t[:, 0:1, None]
+            pred_rb = (k2d_c[:, rb_c] - k2d_c[:, rb_p]) / hand_scales_t[:, 1:2, None]
+            l_h2d_bone = 0.5 * (
+                (lb_w * _gmof(pred_lb - tgt_lb, 0.11)).mean()
+                + (rb_w * _gmof(pred_rb - tgt_rb, 0.11)).mean()
+            ) * cfg.w_hand_2d_bone
+
+            # 3. Validity-weighted anisotropic wrist-relative 3D finger prior (light XY, strong Z depth!)
+            f3d_l = k70_c[:, lf_idx_l] - k70_c[:, _L_WRIST_IDX : _L_WRIST_IDX + 1]
+            f3d_r = k70_c[:, rf_idx_l] - k70_c[:, _R_WRIST_IDX : _R_WRIST_IDX + 1]
+            l_h3d_l = (
+                hand_valid_w[:, 0:1, None]
+                * (
+                    0.5 * F.huber_loss(f3d_l[..., :2], k3d_lf_prior[..., :2], delta=0.018, reduction="none").mean(dim=-1, keepdim=True)
+                    + cfg.w_hand_3d_z_mult * F.huber_loss(f3d_l[..., 2:3], k3d_lf_prior[..., 2:3], delta=0.014, reduction="none")
+                )
+            ).mean()
+            l_h3d_r = (
+                hand_valid_w[:, 1:2, None]
+                * (
+                    0.5 * F.huber_loss(f3d_r[..., :2], k3d_rf_prior[..., :2], delta=0.018, reduction="none").mean(dim=-1, keepdim=True)
+                    + cfg.w_hand_3d_z_mult * F.huber_loss(f3d_r[..., 2:3], k3d_rf_prior[..., 2:3], delta=0.014, reduction="none")
+                )
+            ).mean()
+            l_h3d = 0.5 * (l_h3d_l + l_h3d_r) * cfg.w_hand_3d
+
+            # 4. Validity-weighted hand/wrist parameter priors + all 54 MHR anatomical hand/wrist limits
+            l_hp = 0.5 * (
+                (hand_valid_w[:, 0:1] * F.huber_loss(hand_c_opt[:, :54], hand_prior[:, :54], delta=0.35, reduction="none")).mean()
+                + (hand_valid_w[:, 1:2] * F.huber_loss(hand_c_opt[:, 54:], hand_prior[:, 54:], delta=0.35, reduction="none")).mean()
+            ) * cfg.w_prior_hand
+            l_wp = F.huber_loss(wrist_opt, wrist_init_c, delta=0.45) * 14.0
+            l_hlim = mhr_model.limit_loss(out_c["model_params"]) * 35.0
+
+            # 5. Dedicated wrist-relative 3D finger smoothness (vel Z, accel, jerk) + wrist/hand angular smoothness
+            l_htemp = torch.tensor(0.0, device=dev)
+            f3d_both = torch.cat([f3d_l, f3d_r], dim=1)  # (T, 40, 3)
+            if T >= 2:
+                fvel_z = f3d_both[1:, :, 2] - f3d_both[:-1, :, 2]
+                l_htemp = l_htemp + F.huber_loss(fvel_z, torch.zeros_like(fvel_z), delta=0.008) * (
+                    cfg.w_hand_vel_z * (fps / 30.0)
+                )
+            if T >= 3:
+                facc = f3d_both[2:] - 2.0 * f3d_both[1:-1] + f3d_both[:-2]
+                l_htemp = l_htemp + (
+                    F.huber_loss(facc[..., :2], torch.zeros_like(facc[..., :2]), delta=0.006)
+                    + 2.5 * F.huber_loss(facc[..., 2], torch.zeros_like(facc[..., 2]), delta=0.005)
+                ) * (cfg.w_hand_acc_3d * dt_scale)
+                w_acc = wrist_opt[2:] - 2.0 * wrist_opt[1:-1] + wrist_opt[:-2]
+                h_acc = hand_c_opt[2:] - 2.0 * hand_c_opt[1:-1] + hand_c_opt[:-2]
+                l_htemp = l_htemp + (
+                    F.huber_loss(w_acc, torch.zeros_like(w_acc), delta=0.05) * cfg.w_hand_acc_wrist
+                    + F.huber_loss(h_acc, torch.zeros_like(h_acc), delta=0.06) * cfg.w_hand_acc_param
+                ) * dt_scale
+            if T >= 4:
+                fjerk = f3d_both[3:] - 3.0 * f3d_both[2:-1] + 3.0 * f3d_both[1:-2] - f3d_both[:-3]
+                l_htemp = l_htemp + (
+                    F.huber_loss(fjerk[..., :2], torch.zeros_like(fjerk[..., :2]), delta=0.005)
+                    + 2.5 * F.huber_loss(fjerk[..., 2], torch.zeros_like(fjerk[..., 2]), delta=0.004)
+                ) * (cfg.w_hand_jerk_3d * dt_scale)
+
+            h_loss = l_h2d_abs + l_h2d_rel + l_h2d_bone + l_h3d + l_hp + l_wp + l_hlim + l_htemp
+            h_loss.backward()
+            decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, cfg.iters_stage3)))
+            for pg, blr in zip(opt3.param_groups, base_lrs3, strict=True):
+                pg["lr"] = blr * (0.05 + 0.95 * decay)
+            opt3.step()
+
+        with torch.no_grad():
+            bpose_rot_opt[:, wrist_idxs_t] = wrist_opt.detach()
+            hand_opt.copy_(hand_c_opt.detach())
 
     # Final evaluation with pose correctives enabled + clean separate incam/global temporal polish!
     def _smooth_mhr_params(g6: torch.Tensor, bp: torch.Tensor, hp: torch.Tensor, ct: torch.Tensor, sig_s: float):

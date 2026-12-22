@@ -67,7 +67,7 @@ class BatchedSAM3DBody:
         device: str = "cuda",
         batch_size: int = 16,
         use_hand_decoder: bool = True,
-        thresh_wrist_angle: float = 1.4,
+        thresh_wrist_angle: float = 1.85,
     ):
         repo = resolve_sam3db_repo(sam3db_repo)
         if repo is not None and str(repo) not in sys.path:
@@ -169,6 +169,7 @@ class BatchedSAM3DBody:
         )
         accum: dict[str, list[np.ndarray]] = {k: [] for k in keys}
         hand_valid_list: list[np.ndarray] = []
+        wrist_valid_list: list[np.ndarray] = []
 
         # Precompute MHR wrist indices
         hp = self.model.head_pose
@@ -198,20 +199,33 @@ class BatchedSAM3DBody:
                 pose_out = self.model.forward_step(batch, decoder_type="body")
                 mhr = pose_out["mhr"]
                 hvalid = np.zeros((B, 2), dtype=bool)
+                wvalid = np.zeros((B, 2), dtype=bool)
 
                 if self.use_hand_decoder:
-                    # Prefer SAM's detected hand box; fall back to Sapiens2 hand box when SAM box is tiny
+                    # Fuse SAM's hand box with Sapiens2's Flip-TTA-filtered hand box:
+                    # prevents SAM's hand crop from jumping onto the opposite hand when hands cross
+                    # and recovers small/distant hands cleanly.
                     sam_lbox, sam_rbox = self.model._get_hand_box(pose_out, batch)
                     lbox = sam_lbox.copy()
                     rbox = sam_rbox.copy()
                     if hand_boxes_2d is not None:
                         for bi in range(B):
-                            s2_l = hand_boxes_2d[s + bi, 0]
-                            s2_r = hand_boxes_2d[s + bi, 1]
-                            if (s2_l[2] - s2_l[0]) > 24 and (lbox[bi, 2] - lbox[bi, 0]) < 48:
-                                lbox[bi] = s2_l
-                            if (s2_r[2] - s2_r[0]) > 24 and (rbox[bi, 2] - rbox[bi, 0]) < 48:
-                                rbox[bi] = s2_r
+                            for box_arr, s2_b in ((lbox, hand_boxes_2d[s + bi, 0]), (rbox, hand_boxes_2d[s + bi, 1])):
+                                s2_w = float(s2_b[2] - s2_b[0])
+                                if s2_w <= 20.0:
+                                    continue
+                                sam_w = float(box_arr[bi, 2] - box_arr[bi, 0])
+                                s2_c = 0.5 * (s2_b[:2] + s2_b[2:])
+                                sam_c = 0.5 * (box_arr[bi, :2] + box_arr[bi, 2:])
+                                center_dist = float(np.linalg.norm(s2_c - sam_c))
+                                if sam_w < 64.0 or center_dist > 0.55 * max(s2_w, sam_w):
+                                    # Sapiens2 box is reliable and SAM box is tiny or jumped across hands
+                                    box_arr[bi] = s2_b
+                                else:
+                                    # Smoothly blend box center & conservative envelope size
+                                    bc = 0.55 * s2_c + 0.45 * sam_c
+                                    bs = max(0.55 * s2_w + 0.45 * sam_w, 0.9 * s2_w)
+                                    box_arr[bi] = [bc[0] - 0.5 * bs, bc[1] - 0.5 * bs, bc[0] + 0.5 * bs, bc[1] + 0.5 * bs]
 
                     # Flip left hand horizontally for SAM's right-hand decoder
                     lbox_flip = lbox.copy()
@@ -240,7 +254,24 @@ class BatchedSAM3DBody:
                     lh["joint_global_rots"][:, 78, [1, 2], :] *= -1
                     lh["hand"][:, :54] = lh["hand"][:, 54:]
 
-                    # Wrist consistency & validity checks (matching SAM 3D Body's fusion rules)
+                    # Decoupled validity checks:
+                    # 1. Crop size (>28px recovers distant hands while rejecting degenerate boxes)
+                    sc_l = batch_l["bbox_scale"].flatten(0, 1)
+                    sc_r = batch_r["bbox_scale"].flatten(0, 1)
+                    valid_sz = torch.stack([(sc_l > 28.0).all(dim=1), (sc_r > 28.0).all(dim=1)], dim=1)
+                    # 2. Check ONLY the 21 hand keypoints (indices 21..41 in right/flipped-left hand crop),
+                    #    NOT all 70 body keypoints!
+                    valid_in = torch.stack(
+                        [
+                            lh["pred_keypoints_2d_cropped"][:, 21:42].abs().amax(dim=(1, 2)) < 0.62,
+                            rh["pred_keypoints_2d_cropped"][:, 21:42].abs().amax(dim=(1, 2)) < 0.62,
+                        ],
+                        dim=1,
+                    )
+                    # Finger validity depends ONLY on crop size & in-crop visibility (NOT body forearm twist!)
+                    valid_fingers = valid_sz & valid_in
+
+                    # 3. Wrist orientation consistency + 2D wrist proximity (guards against swapped hands)
                     ori_wrist_rm = self._roma.euler_to_rotmat(
                         "XZY", mhr["body_pose"][:, [41, 43, 42, 31, 33, 32]].unflatten(1, (2, 3))
                     )
@@ -252,35 +283,35 @@ class BatchedSAM3DBody:
                     fused_local = torch.einsum("kabc,kabd->kadc", pred_wrist_global, wrist_zero)
                     ang_diff = self._rot_angle_diff(ori_wrist_rm, fused_local)
                     valid_ang = ang_diff < self.thresh_wrist_angle
-                    valid_sz = torch.stack(
-                        [
-                            (batch_l["bbox_scale"].flatten(0, 1) > 48).all(dim=1),
-                            (batch_r["bbox_scale"].flatten(0, 1) > 48).all(dim=1),
-                        ],
-                        dim=1,
-                    )
-                    valid_in = torch.stack(
-                        [
-                            lh["pred_keypoints_2d_cropped"].abs().amax(dim=(1, 2)) < 0.55,
-                            rh["pred_keypoints_2d_cropped"].abs().amax(dim=(1, 2)) < 0.55,
-                        ],
-                        dim=1,
-                    )
-                    valid = valid_ang & valid_sz & valid_in
-                    hvalid = valid.cpu().numpy()
 
-                    # Fuse valid hand finger poses & wrist twists cleanly into body MHR output
+                    lh_w2d = lh["pred_keypoints_2d"][:, 41].clone()
+                    lh_w2d[:, 0] = W - 1 - lh_w2d[:, 0]
+                    rh_w2d = rh["pred_keypoints_2d"][:, 41]
+                    body_lw2d = mhr["pred_keypoints_2d"][:, 62]
+                    body_rw2d = mhr["pred_keypoints_2d"][:, 41]
+                    wdist_l = (lh_w2d - body_lw2d).norm(dim=-1) / sc_l[:, 0].clamp(min=28.0)
+                    wdist_r = (rh_w2d - body_rw2d).norm(dim=-1) / sc_r[:, 0].clamp(min=28.0)
+                    valid_wpos = torch.stack([wdist_l < 0.55, wdist_r < 0.55], dim=1)
+
+                    valid_wrist = valid_fingers & valid_ang & valid_wpos
+                    hvalid = valid_fingers.cpu().numpy()
+                    wvalid = valid_wrist.cpu().numpy()
+
+                    # Fuse valid wrist twists cleanly into body MHR output
                     wrist_xzy = self._fix_wrist_euler(self._roma.rotmat_to_euler("XZY", fused_local))
                     cur_wrist = mhr["body_pose"][:, [41, 43, 42, 31, 33, 32]].unflatten(1, (2, 3))
                     mhr["body_pose"][:, [41, 43, 42, 31, 33, 32]] = torch.where(
-                        valid.unsqueeze(-1), wrist_xzy, cur_wrist
+                        valid_wrist.unsqueeze(-1), wrist_xzy, cur_wrist
                     ).flatten(1, 2)
 
+                    # Fuse ALL valid high-res finger poses AND hand scales (scale[:, 9]=left, scale[:, 8]=right)!
                     upd_hand = torch.cat([lh["hand"][:, :54], rh["hand"][:, 54:]], dim=1).unflatten(1, (2, 54))
                     cur_hand = mhr["hand"].unflatten(1, (2, 54))
-                    mhr["hand"] = torch.where(valid.unsqueeze(-1), upd_hand, cur_hand).flatten(1, 2)
+                    mhr["hand"] = torch.where(valid_fingers.unsqueeze(-1), upd_hand, cur_hand).flatten(1, 2)
+                    mhr["scale"][:, 9] = torch.where(valid_fingers[:, 0], lh["scale"][:, 9], mhr["scale"][:, 9])
+                    mhr["scale"][:, 8] = torch.where(valid_fingers[:, 1], rh["scale"][:, 8], mhr["scale"][:, 8])
 
-                    # Re-evaluate MHR keypoints with fused hands
+                    # Re-evaluate MHR keypoints with fused hands, wrists, and hand scales
                     _, j3d, _, _, _ = hp.mhr_forward(
                         global_trans=torch.zeros_like(mhr["global_rot"]),
                         global_rot=mhr["global_rot"],
@@ -307,8 +338,10 @@ class BatchedSAM3DBody:
                 for k in keys:
                     accum[k].append(mhr[k].detach().cpu().numpy().astype(np.float32))
                 hand_valid_list.append(hvalid)
+                wrist_valid_list.append(wvalid)
                 pbar.update(B)
 
         out = {k: np.concatenate(v, axis=0) for k, v in accum.items()}
         out["hand_valid"] = np.concatenate(hand_valid_list, axis=0)
+        out["wrist_valid"] = np.concatenate(wrist_valid_list, axis=0)
         return out

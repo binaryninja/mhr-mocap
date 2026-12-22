@@ -245,22 +245,54 @@ class Sapiens2Detector70:
         return {"kp2d": kp2d, "flip_err": flip_err}
 
 
-def hand_boxes_from_mhr70(kp2d: np.ndarray, threshold: float = 0.35, min_kpts: int = 5) -> np.ndarray:
-    """Extract (T, 2, 4) [left, right] hand bounding boxes [x1, y1, x2, y2] from MHR-70 keypoints."""
+def hand_boxes_from_mhr70(
+    kp2d: np.ndarray,
+    threshold: float = 0.35,
+    min_kpts: int = 5,
+    flip_err: np.ndarray | None = None,
+    max_flip_px: float = 28.0,
+) -> np.ndarray:
+    """Extract temporally smoothed (T, 2, 4) [left, right] hand boxes [x1, y1, x2, y2] from MHR-70."""
     # MHR70 left hand: 42..62 (wrist=62, fingers=42..61); right hand: 21..41 (wrist=41, fingers=21..40)
     T = len(kp2d)
     out = np.zeros((T, 2, 4), dtype=np.float32)
-    for side, sl in ((0, slice(42, 63)), (1, slice(21, 42))):
+    for side, (sl, w_idx) in enumerate(((slice(42, 63), 62), (slice(21, 42), 41))):
         pts = kp2d[:, sl]
+        ferr = flip_err[:, sl] if flip_err is not None else None
+        raw_cs = np.zeros((T, 3), dtype=np.float32)  # cx, cy, size
+        valid = np.zeros(T, dtype=bool)
         for t in range(T):
             m = pts[t, :, 2] > threshold
+            if ferr is not None:
+                m = m & (ferr[t] < max_flip_px)
+            # Reject cross-body outliers far from a confident wrist
+            w_ok = kp2d[t, w_idx, 2] > threshold and (flip_err is None or flip_err[t, w_idx] < max_flip_px)
+            if w_ok and m.sum() >= min_kpts:
+                wxy = kp2d[t, w_idx, :2]
+                dists = np.linalg.norm(pts[t, :, :2] - wxy[None, :], axis=-1)
+                med_d = float(np.median(dists[m]))
+                m = m & (dists <= max(med_d * 3.0, 45.0))
             if m.sum() >= min_kpts:
                 xy = pts[t, m, :2]
                 x1, y1 = xy.min(axis=0)
                 x2, y2 = xy.max(axis=0)
-                # Ensure reasonable square box size
-                w, h = x2 - x1, y2 - y1
-                s = max(w, h, 24.0) * 1.35
-                cx, cy = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+                s = max(float(x2 - x1), float(y2 - y1), 24.0) * 1.35
+                raw_cs[t] = [0.5 * (x1 + x2), 0.5 * (y1 + y2), s]
+                valid[t] = True
+
+        # 3-frame median smoothing over valid frames to eliminate crop jitter
+        if valid.sum() >= 3:
+            sm_cs = raw_cs.copy()
+            for t in range(T):
+                if not valid[t]:
+                    continue
+                nb = [k for k in (t - 1, t, t + 1) if 0 <= k < T and valid[k]]
+                if len(nb) >= 2:
+                    sm_cs[t] = np.median(raw_cs[nb], axis=0)
+            raw_cs = sm_cs
+
+        for t in range(T):
+            if valid[t]:
+                cx, cy, s = raw_cs[t]
                 out[t, side] = [cx - 0.5 * s, cy - 0.5 * s, cx + 0.5 * s, cy + 0.5 * s]
     return out

@@ -68,9 +68,9 @@ class Options:
 
     def resolved(self) -> dict:
         presets = {
-            "fast": dict(detector="yolo11m", sapiens2_resolution="576x432", flip_tta=False, use_hand_decoder=False, iters1=70, iters2=80),
-            "balanced": dict(detector="yolo11m", sapiens2_resolution="1024x768", flip_tta=False, use_hand_decoder=True, iters1=95, iters2=110),
-            "accurate": dict(detector="yolo11x", sapiens2_resolution="1024x768", flip_tta=True, use_hand_decoder=True, iters1=110, iters2=130),
+            "fast": dict(detector="yolo11m", sapiens2_resolution="576x432", flip_tta=False, use_hand_decoder=False, iters1=70, iters2=80, iters3=45),
+            "balanced": dict(detector="yolo11m", sapiens2_resolution="1024x768", flip_tta=False, use_hand_decoder=True, iters1=95, iters2=110, iters3=65),
+            "accurate": dict(detector="yolo11x", sapiens2_resolution="1024x768", flip_tta=True, use_hand_decoder=True, iters1=110, iters2=130, iters3=80),
         }
         if self.mode not in presets:
             raise ValueError(f"mode must be one of {list(presets)}")
@@ -253,26 +253,11 @@ def run_video(
     # 4. Batched SAM 3D Body (body + dedicated high-res hand decoders)
     _report("sam3db", 0.50)
     f_tag = f"f{eff_f_mm:.1f}" if eff_f_mm is not None else "fdef"
-    sam_sig = {**base_sig, "f_mm": f_key, "hands": cfg["use_hand_decoder"], "has_ov": options.boxes_override is not None}
+    sam_sig = {**base_sig, "f_mm": f_key, "hands": cfg["use_hand_decoder"], "has_ov": options.boxes_override is not None, "hand_v": 2}
     sam_cache_path = cache / f"sam3db_{f_tag}.pt"
     sam_init = _cache_load(sam_cache_path, sam_sig)
-    if sam_init is None and sam_cache_path.is_file():
-        # Match legacy unrounded float f_mm caches within 0.02 mm
-        raw_obj = torch.load(sam_cache_path, map_location="cpu", weights_only=False)
-        s0 = raw_obj.get("settings", {})
-        if (
-            all(s0.get(k) == sam_sig[k] for k in ("video", "T", "W", "H", "hands", "has_ov"))
-            and (
-                (s0.get("f_mm") is None and f_key is None)
-                or (s0.get("f_mm") is not None and f_key is not None and abs(float(s0["f_mm"]) - f_key) < 0.02)
-            )
-        ):
-            sam_init = raw_obj["value"]
     if sam_init is None:
-        # Backward-compat check for legacy single sam3db.pt
-        sam_init = _cache_load(cache / "sam3db.pt", sam_sig)
-    if sam_init is None:
-        hboxes = hand_boxes_from_mhr70(kp2d_70)
+        hboxes = hand_boxes_from_mhr70(kp2d_70, flip_err=flip_err)
         sam = BatchedSAM3DBody(
             assets.sam_3d_body,
             sam3db_repo=assets.sam3db_repo,
@@ -282,8 +267,6 @@ def run_video(
         sam_init = sam(frame_dir, boxes, K_fullimg, hand_boxes_2d=hboxes)
         del sam
         _free_gpu()
-        _cache_save(sam_cache_path, sam_sig, sam_init)
-    elif not sam_cache_path.is_file():
         _cache_save(sam_cache_path, sam_sig, sam_init)
 
     # 5. Forward-backward shoe optical flow (background-compensated)
@@ -303,6 +286,7 @@ def run_video(
     opt_cfg = OptimizerConfig(
         iters_stage1=cfg["iters1"],
         iters_stage2=cfg["iters2"],
+        iters_stage3=cfg["iters3"],
         static_cam=options.static_cam,
         smooth_incam_s=0.0 if options.smoothing == "none" else (0.030 if options.smoothing == "both" else 0.016),
         smooth_global_s=0.0 if options.smoothing == "none" else (0.044 if options.smoothing == "both" else 0.040),

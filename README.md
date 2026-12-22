@@ -2,7 +2,7 @@
 
 **World-grounded differentiable 3D human body, foot, and hand motion capture on Meta MHR — with zero SMPL-X or MANO registration files required.**
 
-`mhr-mocap` is a standalone, GPU-accelerated production pipeline and drop-in ExMR replacement. It combines **YOLO11 + ByteTrack**, **MoGe-2** automatic camera FOV & floor-normal calibration, **Sapiens2-1B** (all 70 whole-body + foot + finger keypoints with Flip-TTA), **SAM 3D Body** (body + dedicated left/right hand decoders), **gravity-anchored visual odometry**, and a **2-stage differentiable PyTorch MHR bundle adjuster** with physical sole-plane grounding, planted-segment centroid pinning, and ballistic flight mechanics.
+`mhr-mocap` is a standalone, GPU-accelerated production pipeline and drop-in ExMR replacement. It combines **YOLO11 + ByteTrack**, **MoGe-2** automatic camera FOV & floor-normal calibration, **Sapiens2-1B** (all 70 whole-body + foot + finger keypoints with Flip-TTA), **SAM 3D Body** (body + dedicated left/right hand decoders with Flip-TTA-anchored hand boxes and scale fusion), **gravity-anchored visual odometry**, and a **3-stage differentiable PyTorch MHR bundle adjuster** (kinematics → floor/ballistic physics → dedicated Stage-C wrist & 54-DOF finger polish).
 
 <p align="center">
   <img src="docs/assets/running_man_exmr_vs_mhr_mocap.gif" alt="ExMR vs mhr-mocap — Running Man animated comparison" width="800" />
@@ -17,8 +17,9 @@
 - **Dramatically tighter world grounding & trajectories (even with ZERO camera calibration):**
   - On **AIST++ `pose_test`** (10 dance genres, 2,635 real 3D GT frames), `mhr-mocap` with **auto-calibrated FOV & floor (`autoK`, zero GT camera info)** cuts `W-MPJPE₁₀₀` by **-29.8%** (`123.2 → 86.4 mm`, vs raw SAM 3D Body *given GT intrinsics + GT camera rotation*), cuts `RTE` by **-35.5%** (`2.40% → 1.49%`), reduces world acceleration jitter **5.7×** (`31.4 → 5.49 m/s²`), and achieves sub-degree **`0.97°`** world gravity tilt (`0.92°` with known `K`).
   - On **ASPset-510 `test`** (24 distant outdoor Vicon sports clips = 12 dev + 12 strictly unseen holdout, 2,911 frames), `mhr-mocap` cuts `W-MPJPE₁₀₀` by **-36.4% (`autoK`) / -40.3% (`knownK`)**, cuts `WA-MPJPE₁₀₀` in half (**-50.3%**, `222.4 → 110.6 mm`), cuts `RTE` **2.5×** (`7.12% → 2.89%`), and slashes world acceleration error **8.7×** (`74.4 → 8.58 m/s²`) — generalizing identically on the 12 unseen holdout clips.
-- **Large real-video gains over ExMR (6/6 dance clips won on every primary metric):**
-  - Evaluated with an independent **held-out 2D pose detector (RTMW-x)** and dense shoe optical flow across 1,258 dance frames: **-41%** all-joint error (`14.68 → 8.59 px`), **-46%** foot error (`15.27 → 8.23 px`), **-48%** leg error (`19.64 → 10.14 px`), **-64%** grounded vertical drift (`11.98 → 4.32 cm`), **-17%** planted foot skate (`0.518 → 0.430 m/s`, winning 6/6 clips), **2.4×** tighter gravity (`1.88° → 0.77°`), and **`0.00 mm`** floor penetration.
+- **Large real-video gains over ExMR across BOTH body/feet (6/6 clips) AND articulated hands (6/6 expressive clips, 900 f incl. 2 unseen holdout):**
+  - **Body & Feet** (held-out RTMW-x + optical flow across 1,258 dance frames): **-41%** all-joint error (`14.68 → 8.59 px`), **-46%** foot error (`15.27 → 8.23 px`), **-48%** leg error (`19.64 → 10.14 px`), **-64%** grounded vertical drift (`11.98 → 4.32 cm`), **-17%** planted foot skate (`0.518 → 0.430 m/s`, winning 6/6 clips), **2.4×** tighter gravity (`1.88° → 0.77°`), and **`0.00 mm`** floor penetration.
+  - **Hands & Fingers** (6 expressive dance clips = 4 dev + 2 strictly unseen holdout, 900 frames, held-out RTMW-x 42-hand keypoints): beats ExMR on **all 7/7 metrics** — **-53%** wrist error (`13.23 → 6.19 px`), **-43%** 42-joint hand error (`19.20 → 11.02 px`), **-27%** wrist-relative finger error (`15.78 → 11.58 px`), **-32%** fingertip error (`18.91 → 12.95 px`), and **smoother 3D fingers** (`12.16 → 10.59 m/s²` accel, `297.3 → 285.4 m/s³` jerk), while outperforming even raw 2D Sapiens2-1B on all finger metrics.
 - **Preserves sliding shuffles & airborne hops:** 3-state physical sole contact (`airborne` / `planted` / `sliding`) distinguishes moonwalks/slides from planted stances and enforces Newton's 1st & 2nd Laws during flight.
 - **100% local, zero SMPL-X/MANO registration, production-ready:** No 20 s hosted upload limits; exports drop-in ExMR `results.npz` / `results.pt`, 55-joint BVH (`< 0.5 mm` FK error, Blender-ready), AMASS `.npz`, resumable batch CLI, Docker image, and a FastAPI async job server with SQLite persistence and HMAC-SHA256 webhooks.
 
@@ -30,6 +31,7 @@
 - **Single-person capture only:** YOLO11 + ByteTrack selects and reconstructs one primary subject per video; simultaneous multi-person capture is not supported.
 - **Flat-floor assumption & moving-camera translation drift on long dollies/aerials:** Floor calibration assumes a single locally planar ground surface (not stairs or uneven terrain). In moving-camera mode (without `-s`), gravity-anchored VO removes rotation/horizon drift (`4.10° → 0.32°`), but world translation relies on foot contacts, shoe optical flow, and ballistic flight rather than metric scene SLAM — so sustained camera dollies without grounded footsteps still accumulate translation error (in our synthetic 120-frame dolly+pan+hop test, `1.69 m` vs `1.86 m` GT travel, `94.1 mm` `W-MPJPE₁₀₀`).
 - **Kinematic SMPL-X mapping (not native SMPL-X mesh fitting):** Optimization runs directly on Meta MHR; exported `smplx_*` / BVH / AMASS files map MHR joint rotations onto the 55-joint skeleton with zeroed SMPL-X `betas` (native MHR shape/pose parameters are saved separately under `mhr_*`).
+- **Occluded hands & hand-to-hand contact:** When a hand is fully occluded behind the body or heavily motion-blurred, finger pose falls back to validity-interpolated temporal priors rather than visual observation; explicit physical hand-to-hand interpenetration (e.g., tightly clasped fingers) is not yet penalized.
 - **Gated & mixed-license upstream weights:** `mhr-mocap` code is Apache-2.0 and vendored MoGe-2 is MIT, but required checkpoints come from gated Meta HuggingFace repos (`SAM` / `Sapiens` licenses) and Ultralytics `YOLO11` is **AGPL-3.0**. Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
 
 ---
@@ -55,6 +57,12 @@ Animated comparison on frames `176–258` showing live 2D skeleton (`RED = ExMR`
 Top: crossed airborne hop and side kick (`-45%` all-joint error, `-38%` foot error, airborne hops preserved). Bottom: on Frame 380 of the 15.7 s `Aeroplane` clip, ExMR has drifted **`+27.2 cm`** off the floor while `mhr-mocap` stays grounded (`+4.4 cm`, `4.6×` lower drift) and captures individual open fingers via SAM 3D Body's dedicated hand decoders:
 
 ![Spongebob Shuffle Hop and Aeroplane comparison keyframes](docs/assets/compare_spongebob_and_aeroplane.jpg)
+
+### 4. Zoomed Hand Articulation Comparison (`ExMR` vs `mhr-mocap` v1.1 — Dev & Strictly Unseen Holdout)
+
+Close-up crops showing `RED = ExMR` (HaMeR + SMPL-X), `GREEN = mhr-mocap v1.1` (Sapiens2-anchored hand boxes + decoupled finger/scale fusion + Stage-C wrist/54-DOF finger polish), and `CYAN = held-out RTMW-x` across open palms, hat-brim grip, fast swings, splayed fingers, and clenched fists:
+
+![Zoomed hand comparison — ExMR vs mhr-mocap v1.1 across dev and unseen holdout clips](docs/assets/compare_hands_exmr_vs_mhr_mocap.jpg)
 
 ---
 
@@ -103,7 +111,24 @@ Evaluated using a 100% held-out 2D pose estimator (`RTMW-x`, never used during i
 
 *(Arms RTMW-x error also drops `15.30 → 10.72 px` (-30%), with `0.00 mm` floor penetration across all 6/6 clips.)*
 
-### 4. Moving-Camera Benchmarks (3D GT Synthetic & Real Handheld Video)
+### 4. Expressive Hand Articulation Benchmark vs ExMR (6 Clips = 4 Dev + 2 Strictly Unseen Holdout, 900 Frames)
+
+Evaluated across all **42 hand keypoints** (2 wrists + 40 finger joints) using 100% held-out **RTMW-x** (`finger_rel` removes wrist offset to isolate pure wrist orientation + finger curl/spread) and **3D wrist-relative finger smoothness**. Raw per-clip JSON: [`benchmarks/hands_results.json`](benchmarks/hands_results.json).
+
+| Split (Frames) | Method | Wrist (px ↓) | Hand-42 Abs (px ↓) | Finger-Rel (px ↓) | Finger-Rel (% hand ↓) | Tip-Rel (px ↓) | 3D Finger Acc (m/s² ↓) | 3D Finger Jerk (m/s³ ↓) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **Dev 4 clips** (600 f) | ExMR *(HaMeR + SMPL-X)* | 14.32 | 19.36 | 15.69 | 25.58% | 18.90 | 9.57 | **227.3** |
+| | `mhr-mocap` v1.0 *(before hand upgrade)* | 7.38 | 10.85 | 12.64 | 19.75% | 14.13 | 10.58 | 306.1 |
+| | **`mhr-mocap` v1.1** | **6.81** | **10.89** | **11.65** | **18.50%** | **13.22** | **8.78** | 233.7 |
+| **Unseen Holdout 2 clips** (300 f) | ExMR *(HaMeR + SMPL-X)* | 11.07 | 18.88 | 15.97 | 31.66% | 18.93 | 17.36 | 437.1 |
+| *(`trend_mi_chico`, `trend_swim`)* | `Sapiens2_raw` *(2D only)* | 4.23 | 12.00 | 12.18 | 24.62% | 14.25 | — | — |
+| | **`mhr-mocap` v1.1** | **4.95** *(-55%)* | **11.27** *(-40%)* | **11.43** *(-28%)* | **21.96%** *(-31%)* | **12.41** *(-34%)* | **14.21** *(-18%)* | **388.8** *(-11%)* |
+| **Combined 6 Clips** (900 f) | ExMR *(HaMeR + SMPL-X)* | 13.23 | 19.20 | 15.78 | 27.61% | 18.91 | 12.16 | 297.3 |
+| | **`mhr-mocap` v1.1** | **6.19** *(-53%)* | **11.02** *(-43%)* | **11.58** *(-27%)* | **19.65%** *(-29%)* | **12.95** *(-32%)* | **10.59** *(-13%)* | **285.4** *(-4%)* |
+
+*(AIST++ 2,635-frame 3D GT check confirms zero body/foot/world regression: `W-MPJPE₁₀₀` `84.29 → 84.25 mm`, `Wrists` `87.03 → 86.93 mm`, `RTE` `1.65% → 1.65%`, `Tilt` `0.92° → 0.92°`.)*
+
+### 5. Moving-Camera Benchmarks (3D GT Synthetic & Real Handheld Video)
 
 - **Synthetic Moving-Camera 3D GT** (120 f, `+35°` pan + `0.80 m` lateral dolly + `+7°` VO pitch/roll drift observing planted → `+1.34 m` slide → `26.7 cm` parabolic hop):
   - `W-MPJPE₁₀₀`: `344.1 →` **`94.13 mm` (-73%)** | `WA-MPJPE₁₀₀`: `178.7 →` **`56.30 mm` (-68%)** | `RTE`: `9.63% →` **`3.09%` (3.1×)** | End Tilt: `4.10° →` **`0.32°` (12.8×)** | World Travel: `1.20 →` **`1.69 m`** *(GT `1.86 m`)*.
@@ -122,7 +147,7 @@ flowchart LR
     T --> K["Sapiens2-1B<br/>70-kp Whole-Body + Flip-TTA"]
     T --> M["SAM 3D Body (DINOv3)<br/>Per-Frame MHR + Hands"]
     S & C & K & M --> G["Bayesian Floor Calibration<br/>+ 3-State Contact Classifier<br/>(air / planted / sliding)"]
-    G --> O["2-Stage Differentiable<br/>MHR PyTorch Optimizer<br/>(Segment Pin + Ballistic Flight)"]
+    G --> O["3-Stage Differentiable<br/>MHR PyTorch Optimizer<br/>(Body · Floor/Flight · Stage-C Hands)"]
     O --> W["World Grounding<br/>& Slide/Flight Integration"]
     W --> E["Exporters<br/>BVH · AMASS · results.npz/.pt · MP4"]
 ```

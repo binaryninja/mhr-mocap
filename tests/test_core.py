@@ -443,3 +443,81 @@ def test_grazing_angle_contact_guard_and_moving_cam_slide_integration():
     pel_w = np.einsum("tij,tj->ti", wxf.R_c2w, jc_cam[:, 1]) + wxf.t_c2w
     travel_x = float(abs(pel_w[-1, 0] - pel_w[0, 0]))
     assert abs(travel_x - 1.0) < 0.05, f"Moving-cam slide integration failed: travel_x={travel_x:.3f}m"
+
+
+def test_hand_box_flip_outlier_rejection_and_temporal_smoothing():
+    """Verify hand_boxes_from_mhr70 filters Flip-TTA swaps and cross-body outliers cleanly."""
+    from mhr_mocap.keypoints import hand_boxes_from_mhr70
+
+    T = 5
+    kp2d = np.zeros((T, 70, 3), dtype=np.float32)
+    flip_err = np.zeros((T, 70), dtype=np.float32)
+
+    # Place clean left hand around (1000, 800) with ~60 px span
+    rng = np.random.default_rng(42)
+    for t in range(T):
+        kp2d[t, 62] = [1000.0, 800.0, 0.95]  # left wrist
+        offsets = rng.uniform(-30.0, 30.0, size=(20, 2))
+        kp2d[t, 42:62, :2] = np.array([1000.0, 760.0]) + offsets
+        kp2d[t, 42:62, 2] = 0.90
+        flip_err[t, 42:63] = 2.0
+
+    # Inject a 900 px cross-body swap hallucination on frame 2 (middle tip idx 50)
+    kp2d[2, 50, :2] = [120.0, 770.0]
+    flip_err[2, 50] = 940.0
+    # Also inject a stray cross-body outlier with low flip_err on frame 3 (pinky tip idx 58)
+    kp2d[3, 58, :2] = [150.0, 790.0]
+    flip_err[3, 58] = 3.0
+
+    boxes = hand_boxes_from_mhr70(kp2d, flip_err=flip_err)
+    # Every left hand box must stay tightly around x~1000 (not stretched across to x=120!)
+    for t in range(T):
+        x1, y1, x2, y2 = boxes[t, 0]
+        assert x2 > x1 and y2 > y1
+        assert x1 > 850.0 and x2 < 1150.0, f"Outlier leaked into hand box at t={t}: {boxes[t, 0]}"
+
+
+def test_hand_prior_interpolation_and_stage3_hand_weights():
+    """Verify invalid hand prior interpolation, cross-body weight zeroing, and MHR wrist DOF contract."""
+    from mhr_mocap.optimizer import (
+        WRIST_BODY_IDXS,
+        _compute_hand_scales_and_weights,
+        interpolate_invalid_frames,
+    )
+
+    assert WRIST_BODY_IDXS == (31, 32, 33, 41, 42, 43)
+
+    # Linear interpolation across invalid gap [1, 2, 3] and edge hold on [0]
+    arr = np.zeros((6, 4), dtype=np.float32)
+    arr[1] = 10.0
+    arr[4] = 40.0
+    arr[2] = -999.0  # corrupt invalid frame
+    arr[3] = 999.0  # corrupt invalid frame
+    valid = np.array([False, True, False, False, True, False])
+    interp = interpolate_invalid_frames(arr, valid)
+    assert np.allclose(interp[0], 10.0)
+    assert np.allclose(interp[2], 20.0)
+    assert np.allclose(interp[3], 30.0)
+    assert np.allclose(interp[5], 40.0)
+
+    # Hand-scale weight gating zeroes high-flip-err swaps and cross-body outliers
+    T = 4
+    kp = torch.zeros((T, 70, 2), dtype=torch.float32)
+    conf = torch.full((T, 70), 0.9, dtype=torch.float32)
+    ferr = torch.full((T, 70), 1.5, dtype=torch.float32)
+    bbox_h = torch.full((T,), 1000.0, dtype=torch.float32)
+    kp[:, 62] = torch.tensor([600.0, 500.0])  # L wrist
+    kp[:, 53] = torch.tensor([600.0, 450.0])  # L middle MCP (50 px -> hand_span ~ 105 px)
+    kp[:, 50] = torch.tensor([600.0, 400.0])  # L middle tip (100 px)
+    kp[:, 42:62] = kp[:, 53:54]  # clean cluster
+    # Frame 1: massive Flip-TTA swap on idx 42 (thumb tip, local idx 0)
+    ferr[1, 42] = 500.0
+    # Frame 2: cross-body outlier 400 px away from wrist on idx 46 (index tip, local idx 4)
+    kp[2, 46] = torch.tensor([150.0, 500.0])
+
+    h_scales, w_lf, _, _ = _compute_hand_scales_and_weights(kp, conf, ferr, bbox_h)
+    assert float(h_scales[0, 0]) > 90.0
+    assert float(w_lf[0, 0]) > 0.5  # clean thumb tip has strong weight
+    assert float(w_lf[1, 0]) < 1e-4  # 500 px flip swap is crushed to ~0
+    assert float(w_lf[2, 4]) == 0.0  # cross-body outlier is zeroed
+
