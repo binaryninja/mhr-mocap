@@ -1014,5 +1014,40 @@ def test_v13_shared_world_transform_static_and_moving():
     assert drift_p1 < 0.02, f"Moving-cam shared world drifted for planted person 1: {drift_p1:.4f}m"
 
 
+def test_v13_comfyui_scail2_helpers_and_openpose_render():
+    """Verify SCAIL-2 palette/resolution/sorting and Z-sorted OpenPose skeleton rendering."""
+    from mhr_mocap.comfyui import (
+        SCAIL2_PALETTE_RGB,
+        compute_target_resolution,
+        render_openpose_frame,
+        sort_people_for_scail2,
+    )
+
+    assert SCAIL2_PALETTE_RGB[:3] == ((0, 0, 255), (255, 0, 0), (0, 255, 0))
+    w, h = compute_target_resolution(1080, 1920, short_side=512, multiple=32)
+    assert w == 512 and h % 32 == 0 and h in (896, 928)
+
+    # Sort left_to_right puts leftmost person (cx=200) into slot 0 (Blue), rightmost (cx=800) into slot 1 (Red)
+    b_right = np.broadcast_to(np.array([700.0, 200.0, 900.0, 800.0], np.float32), (10, 4)).copy()
+    b_left = np.broadcast_to(np.array([100.0, 200.0, 300.0, 800.0], np.float32), (10, 4)).copy()
+    order = sort_people_for_scail2([b_right, b_left], [np.ones(10, bool), np.ones(10, bool)], sort_by="left_to_right")
+    assert order == [1, 0]
+
+    # Render OpenPose frame from synthetic 3D MHR-70 skeleton
+    K = estimate_K(512, 896)
+    k70 = np.zeros((70, 3), dtype=np.float32)
+    k70[:, 2] = 3.0
+    k70[0] = [0.0, -0.7, 3.0]
+    k70[5], k70[6] = [-0.2, -0.45, 3.0], [0.2, -0.45, 3.0]
+    k70[7], k70[8] = [-0.35, -0.15, 3.0], [0.35, -0.15, 3.0]
+    k70[62], k70[41] = [-0.45, 0.1, 3.0], [0.45, 0.1, 3.0]
+    k70[9], k70[10] = [-0.12, 0.0, 3.0], [0.12, 0.0, 3.0]
+    k70[11], k70[12] = [-0.14, 0.45, 3.0], [0.14, 0.45, 3.0]
+    k70[13], k70[14] = [-0.14, 0.85, 3.0], [0.14, 0.85, 3.0]
+    img = render_openpose_frame([k70], K, 512, 896)
+    assert img.shape == (896, 512, 3) and img.dtype == np.uint8 and int((img > 0).sum()) > 500
+
+
+
 
 

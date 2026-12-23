@@ -53,6 +53,11 @@ def test_cli_subcommands_and_time_parsing():
     assert a_srv.command == "serve"
     assert a_srv.port == 9000 and a_srv.allow_local_paths is True
 
+    a_cui = p.parse_args(["comfyui", "outputs/duet", "--width", "512", "--height", "896", "--passes", "scail2_drive", "scail2_mask"])
+    assert a_cui.command == "comfyui"
+    assert a_cui.width == 512 and a_cui.height == 896
+    assert a_cui.passes == ["scail2_drive", "scail2_mask"]
+
 
 def test_assets_env_resolution_and_missing_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("MHR_MOCAP_CHECKPOINT_DIR", raising=False)

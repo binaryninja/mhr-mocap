@@ -192,6 +192,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--checkpoint-dir", dest="checkpoint_dir", type=Path, default=None)
     p_srv.add_argument("--allow-local-paths", action="store_true", help="Allow submitting server-local video paths")
 
+    # 6. comfyui
+    p_cui = sub.add_parser(
+        "comfyui",
+        help="Export ComfyUI control passes (SCAIL-2 mesh drive & RGB identity masks, depth, normal, OpenPose)",
+    )
+    p_cui.add_argument("run_dir", type=Path, help="Completed mhr-mocap output directory (single or multi-person)")
+    p_cui.add_argument("-o", "--output-dir", dest="output_dir", type=Path, default=None)
+    p_cui.add_argument("--width", type=int, default=None, help="Target width (snapped to multiple of 32)")
+    p_cui.add_argument("--height", type=int, default=None, help="Target height (snapped to multiple of 32)")
+    p_cui.add_argument("--short-side", dest="short_side", type=int, default=512, help="Short side when width/height omitted (default: 512)")
+    p_cui.add_argument(
+        "--passes",
+        nargs="+",
+        default=list(("scail2_drive", "scail2_mask", "depth", "normal", "openpose", "person_masks")),
+        choices=("scail2_drive", "scail2_mask", "depth", "normal", "openpose", "person_masks"),
+    )
+    p_cui.add_argument("--sort-by", dest="sort_by", choices=("left_to_right", "area", "prominence"), default="left_to_right")
+    p_cui.add_argument("--replacement-mode", dest="replacement_mode", action="store_true", help="White bg mask for SCAIL-2 Replacement Mode")
+    p_cui.add_argument("--checkpoint-dir", dest="checkpoint_dir", type=Path, default=None)
+    p_cui.add_argument("--device", default="cuda")
+
     return p
 
 
@@ -276,6 +297,25 @@ def main(argv: list[str] | None = None) -> int:
             allow_local_paths=args.allow_local_paths,
         )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+        return 0
+
+    if args.command == "comfyui":
+        from mhr_mocap.comfyui import export_comfyui_passes
+
+        assets = Assets(root=args.checkpoint_dir) if args.checkpoint_dir else Assets()
+        manifest = export_comfyui_passes(
+            run_dir=args.run_dir,
+            output_dir=args.output_dir,
+            assets=assets,
+            width=args.width,
+            height=args.height,
+            short_side=args.short_side,
+            passes=tuple(args.passes),
+            sort_by=args.sort_by,
+            replacement_mode=args.replacement_mode,
+            device=args.device,
+        )
+        print(json.dumps(manifest, indent=2))
         return 0
 
     parser.error(f"Unknown command: {args.command}")
