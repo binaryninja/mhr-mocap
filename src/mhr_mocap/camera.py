@@ -24,14 +24,49 @@ def estimate_K(width: int, height: int, f_mm: float | None = None) -> np.ndarray
     )
 
 
+def _boxes_at_frame(
+    boxes: np.ndarray | list[np.ndarray] | None,
+    fi: int,
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Return list of all active [x1, y1, x2, y2] person boxes at frame `fi`."""
+    if boxes is None:
+        return []
+    if isinstance(boxes, np.ndarray):
+        if boxes.ndim == 2:
+            if fi < len(boxes) and np.isfinite(boxes[fi]).all():
+                if valid_masks is None or bool(np.asarray(valid_masks)[fi]):
+                    return [boxes[fi]]
+            return []
+        if boxes.ndim == 3:
+            out = []
+            for p in range(len(boxes)):
+                if fi < boxes.shape[1] and np.isfinite(boxes[p, fi]).all():
+                    if valid_masks is None or bool(valid_masks[p][fi]):
+                        out.append(boxes[p, fi])
+            return out
+        return []
+    out = []
+    for p, b_seq in enumerate(boxes):
+        if b_seq is None or fi >= len(b_seq):
+            continue
+        if valid_masks is not None and not bool(valid_masks[p][fi]):
+            continue
+        b = np.asarray(b_seq[fi], dtype=np.float32)
+        if b.shape == (4,) and np.isfinite(b).all():
+            out.append(b)
+    return out
+
+
 def estimate_visual_roll_from_verticals(
     frame_dir: Path | str,
-    boxes: np.ndarray,
+    boxes: np.ndarray | list[np.ndarray],
     num_samples: int = 8,
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
 ) -> tuple[float | None, float]:
     """Estimate camera roll angle (radians) from background vertical architectural lines.
 
-    Masks out the tracked person bounding box so limbs/clothing never pollute background lines.
+    Masks out all tracked person bounding boxes so limbs/clothing never pollute background lines.
     Returns (roll_rad_or_None, confidence_0_to_1).
     """
     paths = frame_paths(frame_dir)
@@ -43,10 +78,11 @@ def estimate_visual_roll_from_verticals(
     for fi in idxs:
         gray = cv2.cvtColor(read_frame_bgr(paths[fi]), cv2.COLOR_BGR2GRAY)
         H, W = gray.shape
-        x1, y1, x2, y2 = boxes[fi]
-        pad = 0.12 * max(x2 - x1, y2 - y1)
-        mx1, my1 = max(0, int(x1 - pad)), max(0, int(y1 - pad))
-        mx2, my2 = min(W, int(x2 + pad)), min(H, int(y2 + pad))
+        padded_boxes: list[tuple[int, int, int, int]] = []
+        for b in _boxes_at_frame(boxes, int(fi), valid_masks=valid_masks):
+            x1, y1, x2, y2 = b
+            pad = 0.12 * max(x2 - x1, y2 - y1)
+            padded_boxes.append((max(0, int(x1 - pad)), max(0, int(y1 - pad)), min(W, int(x2 + pad)), min(H, int(y2 + pad))))
         lines = lsd.detect(gray)[0]
         if lines is None:
             continue
@@ -54,7 +90,7 @@ def estimate_visual_roll_from_verticals(
         for seg in lines[:, 0]:
             ax, ay, bx, by = seg
             cx, cy = 0.5 * (ax + bx), 0.5 * (ay + by)
-            if mx1 <= cx <= mx2 and my1 <= cy <= my2:
+            if any(mx1 <= cx <= mx2 and my1 <= cy <= my2 for mx1, my1, mx2, my2 in padded_boxes):
                 continue
             dx, dy = bx - ax, by - ay
             length = float(np.hypot(dx, dy))
@@ -87,10 +123,11 @@ def estimate_visual_roll_from_verticals(
 
 def estimate_camera_rotations_masked(
     frame_dir: Path | str,
-    boxes: np.ndarray,
+    boxes: np.ndarray | list[np.ndarray],
     K: np.ndarray,
     step: int = 4,
     scale: float = 0.5,
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Estimate world-to-camera rotations R_w2c (T, 3, 3) with the moving person masked out!
 
@@ -135,12 +172,14 @@ def estimate_camera_rotations_masked(
         small = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
         gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
         mask = np.full((H, W), 255, dtype=np.uint8)
-        x1, y1, x2, y2 = boxes[fi] * np.array([W / W0, H / H0, W / W0, H / H0])
-        pad = 0.15 * max(x2 - x1, y2 - y1)
-        mask[
-            max(0, int(y1 - pad)) : min(H, int(y2 + pad)),
-            max(0, int(x1 - pad)) : min(W, int(x2 + pad)),
-        ] = 0
+        scale_xy = np.array([W / W0, H / H0, W / W0, H / H0], dtype=np.float32)
+        for b in _boxes_at_frame(boxes, fi, valid_masks=valid_masks):
+            x1, y1, x2, y2 = b * scale_xy
+            pad = 0.15 * max(x2 - x1, y2 - y1)
+            mask[
+                max(0, int(y1 - pad)) : min(H, int(y2 + pad)),
+                max(0, int(x1 - pad)) : min(W, int(x2 + pad)),
+            ] = 0
         kp, des = sift.detectAndCompute(gray, mask)
         return kp, des
 
@@ -254,8 +293,9 @@ def anchor_rotations_to_scene_gravity(
 
 def detect_background_pixel_shake(
     frame_dir: Path | str,
-    boxes: np.ndarray,
+    boxes: np.ndarray | list[np.ndarray],
     max_frames: int | None = None,
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
 ) -> np.ndarray:
     """Measure per-frame 2D background pixel translation (T-1, 2) via spatially-binned LK flow.
 
@@ -274,12 +314,13 @@ def detect_background_pixel_shake(
     for t in range(T - 1):
         nxt = cv2.cvtColor(read_frame_bgr(paths[t + 1]), cv2.COLOR_BGR2GRAY)
         mask = np.full((H, W), 255, dtype=np.uint8)
-        x1, y1, x2, y2 = boxes[t]
-        pad = 0.14 * max(x2 - x1, y2 - y1)
-        mask[
-            max(0, int(y1 - pad)) : min(H, int(y2 + pad)),
-            max(0, int(x1 - pad)) : min(W, int(x2 + pad)),
-        ] = 0
+        for b in _boxes_at_frame(boxes, t, valid_masks=valid_masks):
+            x1, y1, x2, y2 = b
+            pad = 0.14 * max(x2 - x1, y2 - y1)
+            mask[
+                max(0, int(y1 - pad)) : min(H, int(y2 + pad)),
+                max(0, int(x1 - pad)) : min(W, int(x2 + pad)),
+            ] = 0
         pts = cv2.goodFeaturesToTrack(prev, maxCorners=80, qualityLevel=0.02, minDistance=8, mask=mask)
         if pts is not None and len(pts) >= 6:
             p1, ok1, _ = cv2.calcOpticalFlowPyrLK(prev, nxt, pts, None, **lk)

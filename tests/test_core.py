@@ -710,4 +710,309 @@ def test_v12_preserve_cublas_workspace_guard(monkeypatch):
     assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
 
 
+def test_v13_bytetrack_multiperson_occlusion_and_variable_span():
+    """Verify pure-Python ByteTrack handles crossing people, low-conf & full occlusions, variable spans, and bystanders."""
+    from mhr_mocap.tracker import run_bytetrack
+
+    T, W, H = 60, 1920, 1080
+    dets: list[np.ndarray] = []
+    for t in range(T):
+        frame_dets = []
+        # Person A: walks left -> right (x_center 350 -> 1450), h=500, w=200
+        ax = 350.0 + (1100.0 * t / (T - 1))
+        # Low-conf dip on frames 18..21 (Stage-2 ByteTrack hold); completely occluded on frames 30..36 (7 frames)
+        if not (30 <= t <= 36):
+            score_a = 0.22 if (18 <= t <= 21) else 0.92
+            frame_dets.append([ax - 100.0, 350.0, ax + 100.0, 850.0, score_a])
+
+        # Person B: walks right -> left (x_center 1450 -> 350), h=480, w=190 (crosses A around t=30!)
+        bx = 1450.0 - (1100.0 * t / (T - 1))
+        frame_dets.append([bx - 95.0, 360.0, bx + 95.0, 840.0, 0.94])
+
+        # Person C: enters at frame 25, leaves at frame 52 (variable span, standing at x=1680)
+        if 25 <= t <= 52:
+            frame_dets.append([1600.0, 400.0, 1760.0, 840.0, 0.88])
+
+        # Tiny distant bystander (height = 60 px -> 0.055 H < 0.12 H): must be filtered out!
+        frame_dets.append([100.0, 420.0, 130.0, 480.0, 0.85])
+
+        dets.append(np.asarray(frame_dets, dtype=np.float32))
+
+    tracks = run_bytetrack(dets, width=W, height=H, max_people=0, min_track_frames=10, min_box_height_frac=0.12)
+    assert len(tracks) == 3, f"Expected 3 tracks (bystander filtered), got {len(tracks)}"
+
+    # Identify A (moving right) and B (moving left) among the top 2 tracks
+    cx0 = [0.5 * (tr.boxes[5, 0] + tr.boxes[5, 2]) for tr in tracks[:2]]
+    cx1 = [0.5 * (tr.boxes[55, 0] + tr.boxes[55, 2]) for tr in tracks[:2]]
+    deltas = [c1 - c0 for c0, c1 in zip(cx0, cx1, strict=True)]
+    assert max(deltas) > 600.0 and min(deltas) < -600.0, f"Crossing tracks swapped IDs: deltas={deltas}"
+
+    tr_a = tracks[0] if deltas[0] > 0 else tracks[1]
+    assert tr_a.valid[18:22].all() and tr_a.observed[18:22].all(), "Low-conf occlusion dip was not held by ByteTrack"
+    assert tr_a.valid[30:37].all(), "Short 7-frame full occlusion gap should be bridged"
+    assert not tr_a.observed[30:37].any(), "Unobserved gap frames should have observed=False"
+
+    # Person C has exact variable span [25..52]
+    tr_c = tracks[2]
+    assert not tr_c.valid[:25].any() and tr_c.valid[25:53].all() and not tr_c.valid[53:].any()
+
+    # Single-person parity (max_people=1): returns 1 track valid on all frames
+    t1 = run_bytetrack(dets, width=W, height=H, max_people=1)
+    assert len(t1) == 1 and t1[0].valid.all()
+
+    # Cap max_people=2
+    t2 = run_bytetrack(dets, width=W, height=H, max_people=2)
+    assert len(t2) == 2
+
+    # Person-aware NMS: suppresses nested torso sub-box, tiny shoe box, and merged-pair box while keeping both real dancers!
+    from mhr_mocap.tracker import _nms_boxes
+
+    raw_dup = np.array(
+        [
+            [541, 494, 1080, 1638, 0.996],  # real dancer R
+            [75, 411, 680, 1790, 0.995],    # real dancer L
+            [243, 1347, 368, 1510, 0.850],  # nested shoe sub-box inside L
+            [597, 495, 914, 1211, 0.743],   # nested torso sub-box inside R (same top head)
+            [170, 414, 467, 1188, 0.635],   # nested torso sub-box inside L (same top head)
+            [151, 438, 1048, 1337, 0.530],  # merged-pair box spanning L + R
+        ],
+        dtype=np.float32,
+    )
+    clean_nms = _nms_boxes(raw_dup, iou_thresh=0.55)
+    assert len(clean_nms) == 2, f"Expected exactly 2 real dancers after person-aware NMS, got {len(clean_nms)}"
+    assert np.allclose(clean_nms[0, :4], raw_dup[0, :4]) and np.allclose(clean_nms[1, :4], raw_dup[1, :4])
+
+
+def test_v13_multiperson_scene_masking_and_shared_floor():
+    """Verify multi-box floor normal masking and shared multi-person floor calibration."""
+    from mhr_mocap.ground import calibrate_shared_floor_and_gravity
+    from mhr_mocap.scene_calib import _extract_floor_normal
+
+    H, W = 120, 160
+    pitch = np.radians(7.0)
+    up_true = np.array([0.0, -np.cos(pitch), -np.sin(pitch)], dtype=np.float64)
+    nrm = np.broadcast_to(up_true.astype(np.float32), (H, W, 3)).copy()
+    mask = np.ones((H, W), dtype=bool)
+    # Inject heavily corrupted normals inside TWO separate person bounding boxes on the lower half
+    b0 = np.array([20.0, 50.0, 55.0, 115.0], dtype=np.float32)
+    b1 = np.array([105.0, 50.0, 140.0, 115.0], dtype=np.float32)
+    nrm[50:115, 20:55] = np.array([0.4, -0.82, 0.4], dtype=np.float32)
+    nrm[50:115, 105:140] = np.array([-0.4, -0.82, 0.4], dtype=np.float32)
+
+    u_multi, c_multi = _extract_floor_normal(nrm, mask, [b0, b1], pts=None)
+    assert u_multi is not None and c_multi > 0.5
+    ang_err = float(np.degrees(np.arccos(np.clip(np.dot(u_multi, up_true), -1.0, 1.0))))
+    assert ang_err < 0.25, f"Multi-box masking leaked corrupted person normals: err={ang_err:.2f} deg"
+
+    # Shared floor calibration pooling 2 people at distinct depths (z=2.5 m and z=6.5 m)
+    T = 25
+    x_dir = np.array([1.0, 0.0, 0.0])
+    z_dir = np.cross(up_true, x_dir)
+    d_true = -1.2
+    ls_list, rs_list, kp_list, vms = [], [], [], []
+    for p_z, p_x in ((2.5, -0.8), (6.5, 1.1)):
+        base = up_true * d_true + z_dir * p_z + x_dir * p_x
+        lv = np.broadcast_to((base + x_dir * -0.12).astype(np.float32), (T, 16, 3)).copy()
+        rv = np.broadcast_to((base + x_dir * 0.12).astype(np.float32), (T, 16, 3)).copy()
+        kp = np.zeros((T, 70, 3), dtype=np.float32)
+        kp[:, 5] = base + up_true * 1.4
+        kp[:, 6] = base + up_true * 1.4
+        kp[:, 9] = base + up_true * 0.9
+        kp[:, 10] = base + up_true * 0.9
+        kp[:, 13] = base + up_true * 0.06
+        kp[:, 14] = base + up_true * 0.06
+        ls_list.append(lv)
+        rs_list.append(rv)
+        kp_list.append(kp)
+        vms.append(np.ones(T, dtype=bool))
+
+    shared_cal = calibrate_shared_floor_and_gravity(ls_list, rs_list, kp_list, valid_masks=vms)
+    fl_err = float(np.degrees(np.arccos(np.clip(np.dot(shared_cal.up_cam, up_true), -1.0, 1.0))))
+    assert fl_err < 2.0, f"Shared multi-person floor error too high: {fl_err:.2f} deg"
+    assert abs(shared_cal.floor_d - d_true) < 0.03
+
+
+def test_v13_cross_person_occlusion_and_collision_loss():
+    """Verify foreground-occlusion keypoint attenuation and differentiable inter-person 3D collision resolution."""
+    from mhr_mocap.optimizer import (
+        compute_cross_person_occlusion_weights,
+        compute_interperson_collision_loss,
+    )
+
+    T = 10
+    # Foreground person 0 at z=3.0m, box [400, 200, 600, 800]; Background person 1 at z=4.5m overlapping
+    b0 = np.broadcast_to(np.array([400.0, 200.0, 600.0, 800.0], np.float32), (T, 4)).copy()
+    b1 = np.broadcast_to(np.array([450.0, 220.0, 680.0, 790.0], np.float32), (T, 4)).copy()
+    v0 = np.ones(T, dtype=bool)
+    v1 = np.ones(T, dtype=bool)
+    z0 = np.full(T, 3.0, dtype=np.float32)
+    z1 = np.full(T, 4.5, dtype=np.float32)
+    kp0 = np.zeros((T, 70, 3), dtype=np.float32)
+    kp1 = np.zeros((T, 70, 3), dtype=np.float32)
+    kp0[:, :, :2] = [500.0, 500.0]
+    kp0[:, :, 2] = 0.9
+    kp1[:, :, :2] = [640.0, 500.0]  # outside fg inner box (420..580)
+    kp1[:, :, 2] = 0.9
+    # Snap person 1's left wrist (62) onto person 0's left wrist (500, 500) inside fg inner box!
+    kp1[:, 62, :2] = [502.0, 501.0]
+    ferr0 = np.full((T, 70), 2.0, dtype=np.float32)
+    ferr1 = np.full((T, 70), 2.0, dtype=np.float32)
+
+    occ = compute_cross_person_occlusion_weights([b0, b1], [v0, v1], [z0, z1], [kp0, kp1], [ferr0, ferr1])
+    assert float(occ[0].min()) == 1.0, "Foreground person must never be attenuated"
+    assert float(occ[1][0, 62]) <= 0.055, "Snapped background wrist must be strongly attenuated"
+    assert float(occ[1][0, 0]) == 1.0, "Non-overlapping background keypoint must stay 1.0"
+
+    # Differentiable inter-person 3D collision loss
+    def _standing_kps(offset_xyz: torch.Tensor) -> torch.Tensor:
+        base = torch.zeros((T, 70, 3), dtype=torch.float32)
+        base[:, 0] = torch.tensor([0.0, -1.65, 0.0])
+        base[:, 5] = torch.tensor([-0.18, -1.40, 0.0])
+        base[:, 6] = torch.tensor([0.18, -1.40, 0.0])
+        base[:, 7] = torch.tensor([-0.25, -1.10, 0.0])
+        base[:, 8] = torch.tensor([0.25, -1.10, 0.0])
+        base[:, 62] = torch.tensor([-0.28, -0.85, 0.0])
+        base[:, 41] = torch.tensor([0.28, -0.85, 0.0])
+        base[:, 9] = torch.tensor([-0.10, -0.92, 0.0])
+        base[:, 10] = torch.tensor([0.10, -0.92, 0.0])
+        base[:, 11] = torch.tensor([-0.10, -0.48, 0.0])
+        base[:, 12] = torch.tensor([0.10, -0.48, 0.0])
+        base[:, 13] = torch.tensor([-0.10, -0.05, 0.0])
+        base[:, 14] = torch.tensor([0.10, -0.05, 0.0])
+        return base + offset_xyz[None, None, :]
+
+    vm_t = [torch.ones(T, dtype=torch.bool), torch.ones(T, dtype=torch.bool)]
+    # 1. Well-separated pair (1.2 m apart): EXACT zero loss & zero gradient!
+    off_far = torch.tensor([1.2, 0.0, 4.0], requires_grad=True)
+    loss_far, max_far, n_far = compute_interperson_collision_loss(
+        [_standing_kps(torch.tensor([0.0, 0.0, 4.0])), _standing_kps(off_far)], vm_t
+    )
+    assert float(loss_far.item()) == 0.0 and max_far == 0.0 and n_far == 0
+
+    # 2. Non-co-visible frames: exact zero loss even when positions coincide!
+    vm_disjoint = [torch.tensor([True] * 5 + [False] * 5), torch.tensor([False] * 5 + [True] * 5)]
+    loss_disj, max_disj, _ = compute_interperson_collision_loss(
+        [_standing_kps(torch.tensor([0.0, 0.0, 4.0])), _standing_kps(torch.tensor([0.0, 0.0, 4.0]))], vm_disjoint
+    )
+    assert float(loss_disj.item()) == 0.0 and max_disj == 0.0
+
+    # 3. Colliding pair (overlapping at 5 cm apart): gradient descent cleanly separates them!
+    p0_off = torch.tensor([0.0, 0.0, 4.0], requires_grad=True)
+    p1_off = torch.tensor([0.05, 0.0, 4.02], requires_grad=True)
+    opt = torch.optim.Adam([p0_off, p1_off], lr=0.04)
+    _, pen_init, _ = compute_interperson_collision_loss([_standing_kps(p0_off), _standing_kps(p1_off)], vm_t)
+    assert pen_init > 0.25
+    for _ in range(45):
+        opt.zero_grad()
+        loss_c, _, _ = compute_interperson_collision_loss([_standing_kps(p0_off), _standing_kps(p1_off)], vm_t)
+        loss_c.backward()
+        opt.step()
+    _, pen_after, _ = compute_interperson_collision_loss([_standing_kps(p0_off), _standing_kps(p1_off)], vm_t)
+    assert pen_after < 0.005, f"Collision loss failed to separate overlapping people: pen_after={pen_after:.4f}m"
+
+
+def test_v13_shared_world_transform_static_and_moving():
+    """Verify shared world transform preserves exact inter-person 3D separation on static & moving cameras."""
+    from mhr_mocap.world import compute_shared_world_transform
+
+    T = 30
+    pitch = np.radians(6.0)
+    up_cam = np.array([0.0, -np.cos(pitch), -np.sin(pitch)], dtype=np.float32)
+    x_dir = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    z_dir = np.cross(up_cam, x_dir).astype(np.float32)
+    d_fl = -1.1
+
+    def _make_person(px: float, pz: float, y_lift: np.ndarray | None = None):
+        jc = np.zeros((T, 127, 3), dtype=np.float32)
+        verts = np.zeros((T, 20, 3), dtype=np.float32)
+        lift = np.zeros(T, dtype=np.float32) if y_lift is None else y_lift
+        for t in range(T):
+            sole = up_cam * (d_fl + lift[t]) + x_dir * px + z_dir * pz
+            pel = sole + up_cam * 0.90
+            jc[t, 1] = pel
+            jc[t, 2] = pel + x_dir * 0.10
+            jc[t, 18] = pel - x_dir * 0.10
+            jc[t, 75] = pel + up_cam * 0.50 + x_dir * 0.20
+            jc[t, 39] = pel + up_cam * 0.50 - x_dir * 0.20
+            verts[t] = sole[None, :]
+        return jc, verts
+
+    jc0, v0 = _make_person(0.0, 4.0)
+    jc1, v1 = _make_person(1.5, 4.8)
+    vm0 = np.ones(T, dtype=bool)
+    vm1 = np.ones(T, dtype=bool)
+    vm1[:8] = False  # Person 1 enters at frame 8
+    cal = FloorCalibration(up_cam=up_cam, floor_d=d_fl, plane_residual_m=0.0, depth_span_m=1.0)
+    ca_planted = ContactAnalysis(
+        foot_contact=np.ones((T, 2), dtype=bool),
+        foot_state=np.ones((T, 2), dtype=np.uint8),
+        part_contact=np.ones((T, 2, 2), dtype=bool),
+        part_height=np.zeros((T, 2, 2), dtype=np.float32),
+        is_flight=np.zeros(T, dtype=bool),
+        shoe_flow_px=np.zeros((T - 1, 2, 2, 2), dtype=np.float32),
+        shoe_flow_valid=np.ones((T - 1, 2, 2), dtype=bool),
+        floor_hit=np.zeros((T, 2, 3, 3), dtype=np.float32),
+        floor_vel_mps=np.zeros((T - 1, 2, 2, 3), dtype=np.float32),
+        static_conf_logits=np.ones((T, 6), dtype=np.float32),
+    )
+
+    # 1. Static camera: exact shared floor & exact Euclidean separation
+    wxf_s = compute_shared_world_transform(
+        [jc0, jc1], [v0, v1], [vm0, vm1], np.arange(10), np.arange(10, 20), cal, [ca_planted, ca_planted], static_cam=True
+    )
+    p0_w = np.einsum("tij,tj->ti", wxf_s.R_c2w, jc0[:, 1]) + wxf_s.t_c2w
+    p1_w = np.einsum("tij,tj->ti", wxf_s.R_c2w, jc1[:, 1]) + wxf_s.t_c2w
+    v0_w = np.einsum("tij,tvj->tvi", wxf_s.R_c2w, v0) + wxf_s.t_c2w[:, None, :]
+    v1_w = np.einsum("tij,tvj->tvi", wxf_s.R_c2w, v1) + wxf_s.t_c2w[:, None, :]
+    assert np.abs(v0_w[..., 1]).max() < 1e-4 and np.abs(v1_w[8:, ..., 1]).max() < 1e-4
+    sep_cam = np.linalg.norm(jc1[15, 1] - jc0[15, 1])
+    sep_w = np.linalg.norm(p1_w[15] - p0_w[15])
+    assert abs(float(sep_w - sep_cam)) < 1e-4
+
+    # 2. Moving camera: camera pans/dollies +1.0 m/s X while Person 0 jumps (airborne t=10..19) and Person 1 stays planted!
+    fps = 30.0
+    v_cam_x = 1.0 / fps
+    cam_shift = np.arange(T, dtype=np.float32) * v_cam_x
+    jc0_m, v0_m = _make_person(0.0, 4.0)
+    jc1_m, v1_m = _make_person(1.5, 4.0)
+    # Shift both people in camera frame by -cam_shift along X (simulating camera translating +cam_shift!)
+    jc0_m[:, :, 0] -= cam_shift[:, None]
+    v0_m[:, :, 0] -= cam_shift[:, None]
+    jc1_m[:, :, 0] -= cam_shift[:, None]
+    v1_m[:, :, 0] -= cam_shift[:, None]
+    # Person 0 is airborne during frames 10..19
+    fl0 = np.zeros(T, dtype=bool)
+    fl0[10:20] = True
+    ca0_jump = ContactAnalysis(
+        foot_contact=np.repeat((~fl0)[:, None], 2, axis=1),
+        foot_state=np.repeat(np.where(fl0, 0, 1).astype(np.uint8)[:, None], 2, axis=1),
+        part_contact=np.broadcast_to((~fl0)[:, None, None], (T, 2, 2)).copy(),
+        part_height=np.zeros((T, 2, 2), dtype=np.float32),
+        is_flight=fl0,
+        shoe_flow_px=np.zeros((T - 1, 2, 2, 2), dtype=np.float32),
+        shoe_flow_valid=np.ones((T - 1, 2, 2), dtype=bool),
+        floor_hit=np.zeros((T, 2, 3, 3), dtype=np.float32),
+        floor_vel_mps=np.zeros((T - 1, 2, 2, 3), dtype=np.float32),
+        static_conf_logits=np.ones((T, 6), dtype=np.float32),
+    )
+    R_id = np.repeat(np.eye(3, dtype=np.float32)[None], T, axis=0)
+    wxf_m = compute_shared_world_transform(
+        [jc0_m, jc1_m],
+        [v0_m, v1_m],
+        [np.ones(T, dtype=bool), np.ones(T, dtype=bool)],
+        np.arange(10),
+        np.arange(10, 20),
+        cal,
+        [ca0_jump, ca_planted],
+        static_cam=False,
+        R_w2c=R_id,
+        fps=fps,
+    )
+    p1_wm = np.einsum("tij,tj->ti", wxf_m.R_c2w, jc1_m[:, 1]) + wxf_m.t_c2w
+    # Person 1 was standing still on the floor -> world XZ drift must be < 2 cm despite 1.0 m camera dolly!
+    drift_p1 = float(np.linalg.norm(p1_wm[-1, [0, 2]] - p1_wm[0, [0, 2]]))
+    assert drift_p1 < 0.02, f"Moving-cam shared world drifted for planted person 1: {drift_p1:.4f}m"
+
+
+
 

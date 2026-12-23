@@ -2,6 +2,30 @@
 
 All notable changes to `mhr-mocap` are documented here.
 
+## [1.3.0] - 2026-12-23
+
+Multi-Person Coupled Scene Capture & Permissive Detector/Tracker Upgrade (Zero AGPL Dependencies by Default).
+
+### Added
+- **Multi-person coupled 3D capture (`--multi-person`, `--max-people N`, `Options(multi_person=True)`):**
+  - Default remains single-person (`max_people=1, multi_person=False`) for 100% drop-in ExMR backwards compatibility.
+  - Multi-person mode outputs shared scene artifacts (`scene.json`, `results_multi.npz`, combined Z-buffered multi-color `<stem>_incam.mp4` / `<stem>_global.mp4` / `<stem>_incam_global.mp4`) plus per-person ExMR-compatible subfolders (`person_00/`, `person_01/`, ...) containing `results.npz`, `results.pt`, `<stem>_pXX.bvh`, and `<stem>_pXX_amass.npz` expressed in **ONE exact shared Y-up world coordinate frame** (verified `< 0.001 mm` shared-world BVH-to-NPZ separation parity).
+  - **Shared floor calibration (`calibrate_shared_floor_and_gravity` in `ground.py`):** Pools standing sole clouds across all visible people to calibrate ONE shared floor plane `(up_cam, floor_d)` with wider spatial baseline.
+  - **Cross-person 2D foreground-occlusion attenuation (`compute_cross_person_occlusion_weights` in `optimizer.py`):** Attenuates background-person keypoints that overlap a closer foreground person's body box (especially keypoints snapped onto the foreground person or exhibiting high Flip-TTA error), preventing limb-snapping during crossings.
+  - **Joint GPU inter-person 3D collision avoidance (`compute_interperson_collision_loss`, `refine_multi_person_joint`, `optimize_multi_person_scene` in `optimizer.py`):** Differentiable 16-sphere anatomical body-volume separation on co-visible frames locked onto the shared floor plane (zero perturbation / zero overhead when people do not penetrate; toggleable via `--no-interperson-collision`).
+  - **Shared static & moving-camera world transform (`compute_shared_world_transform` in `world.py`):** Produces ONE physical camera trajectory `(R_c2w, t_c2w)` shared across every person (in moving-camera mode, pools grounded feet across all active people so one dancer jumping stays anchored by other grounded dancers; velocity smoothing eliminates ramp endpoint lag).
+  - **Multi-person masked scene & camera estimation (`scene_calib.py`, `camera.py`, `ground.py`):** Masks out ALL active people simultaneously from MoGe-2 floor RANSAC, background verticals, camera shake, pycolmap VO, and static shoe-flow background models.
+  - **Sparse active-frame inference (`keypoints.py`, `sam3db.py`):** Skips GPU inference on frames where a person is absent (`valid_mask=False`), loading Sapiens2-1B and SAM 3D Body weights once across all `N` people.
+  - **Single-pass GPU Z-buffered multi-color renderer (`render_multi_person_videos` in `render.py`):** Rasterizes all active person meshes together in one `nvdiffrast` pass with a high-contrast colorblind-friendly palette for exact pixel-level cross-person occlusion and combined floor shadows.
+  - **Multi-person batch resume & FastAPI nested artifact streaming (`batch.py`, `server.py`):** Supports `multi_person`/`max_people` options, `scene.json` resume checks, and safe `person_XX/<file>` artifact streaming with strict path-traversal protection.
+
+### Changed
+- **Replaced AGPL `YOLO11` (`ultralytics`) + `lap` with permissive pure-PyTorch detection & pure-Python ByteTrack (`tracker.py`, `pyproject.toml`, `assets.py`, `doctor.py`, `downloader.py`):**
+  - Default detector is now `torchvision`'s **Faster R-CNN ResNet50-FPN v2** (`fasterrcnn_v2` / `fasterrcnn_v2_fast`, **BSD-3-Clause**, pure PyTorch CUDA BF16) paired with a self-contained pure-Python 2-stage Kalman ByteTrack tracker (`scipy.optimize.linear_sum_assignment`, **BSD-3-Clause**) with person-aware NMS (nested torso/shoe sub-box + merged-pair suppression), HSV torso appearance-assisted tracklet stitching, and post-tracking shadow-track deduplication.
+  - Verified single-person parity vs legacy `yolo11x` on real dance (`0.9714` box IoU, `0.51 px` mean 2D joint diff, `3.18 mm` mean 3D world joint diff; `2.92 vs 2.96 px` reprojection error).
+  - Removed `ultralytics` and `lap` from required dependencies in `pyproject.toml` (optional extras `rtdetr` for Apache-2.0 RT-DETRv2 and `yolo-legacy` for opt-in legacy YOLO11 remain available).
+  - Expanded standalone unit test suite to `28/28` passing tests covering crossing multi-person tracking, occlusion recovery, variable spans, person-aware NMS, multi-box floor masking, shared floor calibration, foreground-occlusion attenuation, differentiable 3D collision resolution, shared static/moving world frames, and multi-person CLI/batch/server contracts.
+
 ## [1.2.0] - 2026-12-23
 
 Comprehensive Weakness Audit, Algorithmic Upgrades, Speedups, and Multi-Video CUDA Stability Release.

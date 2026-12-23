@@ -25,6 +25,7 @@ from mhr_mocap.ground import (
     ContactAnalysis,
     FloorCalibration,
     calibrate_floor_and_gravity,
+    calibrate_shared_floor_and_gravity,
     classify_foot_contacts,
     has_visible_feet,
 )
@@ -303,47 +304,67 @@ def _optimize_window(
     freeze_identity: bool = False,
     scene_up_cam: np.ndarray | None = None,
     scene_up_conf: float = 0.0,
+    valid_mask: np.ndarray | None = None,
+    occ_weight: np.ndarray | None = None,
+    fixed_floor_cal: FloorCalibration | None = None,
+    warm_start: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict[str, np.ndarray], FloorCalibration, ContactAnalysis]:
     """Optimize one contiguous temporal window on GPU."""
     dev = mhr_model.scale_mean.device
     T = len(kp2d_mhr70)
+    v_mask_np = np.ones(T, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    has_sparse = not bool(v_mask_np.all())
+    vm_t = torch.from_numpy(v_mask_np.astype(np.float32)).to(dev)  # (T,)
+    vm_idx = v_mask_np if v_mask_np.any() else np.ones(T, dtype=bool)
 
-    # Shared single-identity shape & scale (robust median across frames)
-    sh0 = shared_shape_init if shared_shape_init is not None else np.median(sam_init["shape"], axis=0, keepdims=True)
-    sc0 = shared_scale_init if shared_scale_init is not None else np.median(sam_init["scale"], axis=0, keepdims=True)
+    # Shared single-identity shape & scale (robust median across valid frames)
+    if warm_start is not None and "shape" in warm_start and "scale" in warm_start:
+        sh0 = np.asarray(warm_start["shape"], dtype=np.float32).reshape(1, -1)
+        sc0 = np.asarray(warm_start["scale"], dtype=np.float32).reshape(1, -1)
+    else:
+        sh0 = shared_shape_init if shared_shape_init is not None else np.median(sam_init["shape"][vm_idx], axis=0, keepdims=True)
+        sc0 = shared_scale_init if shared_scale_init is not None else np.median(sam_init["scale"][vm_idx], axis=0, keepdims=True)
     shape_init = torch.from_numpy(sh0.astype(np.float32)).to(dev)
     scale_init = torch.from_numpy(sc0.astype(np.float32)).to(dev)
 
-    grot_euler_init = torch.from_numpy(sam_init["global_rot"].astype(np.float32)).to(dev)
+    grot_src = warm_start["global_rot"] if (warm_start is not None and "global_rot" in warm_start) else sam_init["global_rot"]
+    grot_euler_init = torch.from_numpy(grot_src.astype(np.float32)).to(dev)
     grot_mat_init = zyx_euler_to_rotmat(grot_euler_init)
     grot6d_init = rotmat_to_rot6d(grot_mat_init)
     bpose_np = despike_wrist_body_pose(sam_init["body_pose"].astype(np.float32))
-    bpose_init = torch.from_numpy(bpose_np).to(dev)
+    bpose_warm = warm_start["body_pose"].astype(np.float32) if (warm_start is not None and "body_pose" in warm_start) else bpose_np
+    bpose_init = torch.from_numpy(bpose_warm).to(dev)
     hand_raw_np = sam_init["hand"].astype(np.float32)
     hand_valid_np = (
         np.asarray(sam_init["hand_valid"], dtype=bool)
         if "hand_valid" in sam_init
         else np.ones((T, 2), dtype=bool)
     )
+    if has_sparse:
+        hand_valid_np = hand_valid_np & v_mask_np[:, None]
     # Validity-interpolated hand initialization & priors: invalid/blurry body-only frames
     # are smoothly bridged from valid high-res hand-decoder frames rather than polluting them!
     hand_clean_np = hand_raw_np.copy()
     hand_clean_np[:, :54] = interpolate_invalid_frames(hand_raw_np[:, :54], hand_valid_np[:, 0])
     hand_clean_np[:, 54:] = interpolate_invalid_frames(hand_raw_np[:, 54:], hand_valid_np[:, 1])
-    hand_init = torch.from_numpy(hand_clean_np).to(dev)
+    hand_warm = warm_start["hand"].astype(np.float32) if (warm_start is not None and "hand" in warm_start) else hand_clean_np
+    hand_init = torch.from_numpy(hand_warm).to(dev)
     hand_valid_w = torch.from_numpy(np.where(hand_valid_np, 1.0, 0.15).astype(np.float32)).to(dev)  # (T, 2)
-    camt_raw_np = sam_init["pred_cam_t"].astype(np.float32).copy()
-    if cfg.prior_denoise_s > 0.0 and T >= 5:
-        from scipy.ndimage import gaussian_filter1d
+    if warm_start is not None and "cam_t" in warm_start:
+        camt_raw_np = warm_start["cam_t"].astype(np.float32).copy()
+    else:
+        camt_raw_np = sam_init["pred_cam_t"].astype(np.float32).copy()
+        if cfg.prior_denoise_s > 0.0 and T >= 5:
+            from scipy.ndimage import gaussian_filter1d
 
-        # Gently pre-denoise raw SAM 3D Body depth Z spikes (~1.6 frames) so Adam starts cleanly
-        # without distorting real sprints or jumps!
-        camt_raw_np[:, 2] = gaussian_filter1d(camt_raw_np[:, 2], sigma=cfg.prior_denoise_s * fps, axis=0, mode="nearest")
+            # Gently pre-denoise raw SAM 3D Body depth Z spikes (~1.6 frames) so Adam starts cleanly
+            # without distorting real sprints or jumps!
+            camt_raw_np[:, 2] = gaussian_filter1d(camt_raw_np[:, 2], sigma=cfg.prior_denoise_s * fps, axis=0, mode="nearest")
     camt_init = torch.from_numpy(camt_raw_np).to(dev)
-    z_med = float(np.median(camt_raw_np[:, 2])) if T > 0 else 4.0
+    z_med = float(np.median(camt_raw_np[vm_idx, 2])) if T > 0 else 4.0
     # Perspective step scaling: depth error scales linearly with camera distance Z (~16-20m outdoors)
     z_lr_scale = float(np.clip(z_med / 4.5, 1.0, 4.0))
-    feet_visible = has_visible_feet(kp2d_mhr70)
+    feet_visible = has_visible_feet(kp2d_mhr70, valid_mask=v_mask_np if has_sparse else None)
 
     # Root-relative 3D keypoint & pose prior from SAM 3D Body.
     # CRITICAL: Denoise the raw single-frame SAM 3D Body prior over time (sigma ~ 1.6 frames)
@@ -385,6 +406,15 @@ def _optimize_window(
     bbox_h = torch.from_numpy((boxes[:, 3] - boxes[:, 1]).astype(np.float32)).to(dev).clamp(min=32.0)
     w2d = _keypoint_weights(kp2d_conf, flip_err_t, bbox_h, dev)
     hand_scales_t, w_lf20, w_rf20, _ = _compute_hand_scales_and_weights(kp2d_tgt, kp2d_conf, flip_err_t, bbox_h)
+    if occ_weight is not None:
+        occ_t = torch.from_numpy(np.asarray(occ_weight, dtype=np.float32)).to(dev)
+        w2d = w2d * occ_t
+        w_lf20 = w_lf20 * occ_t[:, list(_L_FINGER_IDXS)]
+        w_rf20 = w_rf20 * occ_t[:, list(_R_FINGER_IDXS)]
+    if has_sparse:
+        w2d = w2d * vm_t[:, None]
+        w_lf20 = w_lf20 * vm_t[:, None]
+        w_rf20 = w_rf20 * vm_t[:, None]
 
     # Scale prior weights: slightly softer on hand scales (indices 8=r_hands, 9=l_hands) so Stage A fits palm size
     scale_prior_w = torch.ones((1, scale_init.shape[1]), device=dev, dtype=torch.float32)
@@ -413,7 +443,7 @@ def _optimize_window(
     scale_opt = scale_init.clone().requires_grad_(not freeze_identity)
     grot6d_opt = grot6d_init.clone().requires_grad_(True)
     bpose_rot_init = bpose_init[:, :124].clone()
-    bpose_trans_init = torch.median(bpose_init[:, 124:130], dim=0, keepdim=True).values
+    bpose_trans_init = torch.median(bpose_init[vm_idx, 124:130], dim=0, keepdim=True).values
     bpose_rot_opt = bpose_rot_init.clone().requires_grad_(True)
     bpose_trans_opt = bpose_trans_init.clone().requires_grad_(not freeze_identity)
     hand_opt = hand_init.clone().requires_grad_(True)
@@ -571,17 +601,21 @@ def _optimize_window(
         ls_v = verts_a[:, mhr_model.left_sole_verts].cpu().numpy()
         rs_v = verts_a[:, mhr_model.right_sole_verts].cpu().numpy()
 
-    floor_cal = calibrate_floor_and_gravity(
-        ls_v,
-        rs_v,
-        k70_a,
-        R_w2c=R_w2c,
-        visual_roll_rad=visual_roll_rad,
-        visual_roll_conf=visual_roll_conf,
-        scene_up_cam=scene_up_cam,
-        scene_up_conf=scene_up_conf,
-        feet_visible=feet_visible,
-    )
+    if fixed_floor_cal is not None:
+        floor_cal = fixed_floor_cal
+    else:
+        floor_cal = calibrate_floor_and_gravity(
+            ls_v,
+            rs_v,
+            k70_a,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            feet_visible=feet_visible,
+            valid_mask=v_mask_np if has_sparse else None,
+        )
     contacts = classify_foot_contacts(
         lh_v,
         lf_v,
@@ -596,6 +630,7 @@ def _optimize_window(
         fps=fps,
         R_w2c=R_w2c,
         feet_visible=feet_visible,
+        valid_mask=v_mask_np if has_sparse else None,
     )
 
     # ---- STAGE B: Floor-Grounded, Slide-Aware & Ballistic Physics Refinement ----
@@ -720,17 +755,19 @@ def _optimize_window(
                 out_m, _, _ = eval_seq(need_verts=True)
                 vm = out_m["verts"]
                 k70_m = out_m["kps70"].cpu().numpy()
-                floor_cal = calibrate_floor_and_gravity(
-                    vm[:, mhr_model.left_sole_verts].cpu().numpy(),
-                    vm[:, mhr_model.right_sole_verts].cpu().numpy(),
-                    k70_m,
-                    R_w2c=R_w2c,
-                    visual_roll_rad=visual_roll_rad,
-                    visual_roll_conf=visual_roll_conf,
-                    scene_up_cam=scene_up_cam,
-                    scene_up_conf=scene_up_conf,
-                    feet_visible=feet_visible,
-                )
+                if fixed_floor_cal is None:
+                    floor_cal = calibrate_floor_and_gravity(
+                        vm[:, mhr_model.left_sole_verts].cpu().numpy(),
+                        vm[:, mhr_model.right_sole_verts].cpu().numpy(),
+                        k70_m,
+                        R_w2c=R_w2c,
+                        visual_roll_rad=visual_roll_rad,
+                        visual_roll_conf=visual_roll_conf,
+                        scene_up_cam=scene_up_cam,
+                        scene_up_conf=scene_up_conf,
+                        feet_visible=feet_visible,
+                        valid_mask=v_mask_np if has_sparse else None,
+                    )
                 contacts = classify_foot_contacts(
                     vm[:, mhr_model.left_heel_verts].cpu().numpy(),
                     vm[:, mhr_model.left_fore_verts].cpu().numpy(),
@@ -745,6 +782,7 @@ def _optimize_window(
                     fps=fps,
                     R_w2c=R_w2c,
                     feet_visible=feet_visible,
+                    valid_mask=v_mask_np if has_sparse else None,
                 )
                 (
                     up0, up_t, floor_d, part_c, planted_m, sliding_m, flight_m,
@@ -762,7 +800,7 @@ def _optimize_window(
         # 5. Zero floor penetration on ALL 974 sole vertices
         sole_v = verts[:, all_sole_idx]  # (T, V_sole, 3)
         h_sole = torch.einsum("tvc,tc->tv", sole_v, up_t) - floor_d
-        l_pen = F.relu(-h_sole).square().mean() * cfg.w_floor_pen
+        l_pen = (vm_t[:, None] * F.relu(-h_sole).square()).mean() * cfg.w_floor_pen
 
         # 5b. Continuous Geman-McClure soft-grounding on lowest sole vertex per frame:
         #     pulls grounded depth-drifted frames cleanly to y=0 while disabled on confirmed flight
@@ -772,7 +810,7 @@ def _optimize_window(
         upper_h_t = torch.einsum("tkc,tc->tk", k70_cam[:, [0, 5, 6, 7, 8, 41, 62]], up_t).min(dim=-1).values - floor_d
         feet_low_m = (h_min_frame < (upper_h_t + 0.08)).float()
         h_pos = F.relu(h_min_frame)
-        non_fl = (1.0 - flight_m) * feet_low_m
+        non_fl = (1.0 - flight_m) * feet_low_m * vm_t
         l_soft_g = (non_fl * (h_pos.square() / (h_pos.square() + 0.12 ** 2))).mean() * cfg.w_soft_ground
 
         # 6. Part-aware contact grounding (heel & forefoot independently -> preserves heel-toe pivots!)
@@ -1092,17 +1130,21 @@ def _optimize_window(
         ls_v = verts_f[:, mhr_model.left_sole_verts].cpu().numpy()
         rs_v = verts_f[:, mhr_model.right_sole_verts].cpu().numpy()
 
-    floor_final = calibrate_floor_and_gravity(
-        ls_v,
-        rs_v,
-        k70_f,
-        R_w2c=R_w2c,
-        visual_roll_rad=visual_roll_rad,
-        visual_roll_conf=visual_roll_conf,
-        scene_up_cam=scene_up_cam,
-        scene_up_conf=scene_up_conf,
-        feet_visible=feet_visible,
-    )
+    if fixed_floor_cal is not None:
+        floor_final = fixed_floor_cal
+    else:
+        floor_final = calibrate_floor_and_gravity(
+            ls_v,
+            rs_v,
+            k70_f,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            feet_visible=feet_visible,
+            valid_mask=v_mask_np if has_sparse else None,
+        )
     contacts_final = classify_foot_contacts(
         lh_v,
         lf_v,
@@ -1117,6 +1159,7 @@ def _optimize_window(
         fps=fps,
         R_w2c=R_w2c,
         feet_visible=feet_visible,
+        valid_mask=v_mask_np if has_sparse else None,
     )
 
     opt_params = {
@@ -1154,6 +1197,10 @@ def optimize_sequence(
     shoe_flow_valid: np.ndarray,
     scene_up_cam: np.ndarray | None = None,
     scene_up_conf: float = 0.0,
+    valid_mask: np.ndarray | None = None,
+    occ_weight: np.ndarray | None = None,
+    fixed_floor_cal: FloorCalibration | None = None,
+    warm_start: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict[str, np.ndarray], FloorCalibration, ContactAnalysis]:
     """Optimize arbitrary-length sequence (single pass for T <= chunk_size, blended overlapping chunks if longer)."""
     T = len(kp2d_mhr70)
@@ -1174,11 +1221,21 @@ def optimize_sequence(
             shoe_flow_valid,
             scene_up_cam=scene_up_cam,
             scene_up_conf=scene_up_conf,
+            valid_mask=valid_mask,
+            occ_weight=occ_weight,
+            fixed_floor_cal=fixed_floor_cal,
+            warm_start=warm_start,
         )
 
     # Long video: optimize overlapping windows with a single shared identity (median shape/scale)
-    shared_shape = np.median(sam_init["shape"], axis=0, keepdims=True).astype(np.float32)
-    shared_scale = np.median(sam_init["scale"], axis=0, keepdims=True).astype(np.float32)
+    vm_full = np.ones(T, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    vm_idx = vm_full if vm_full.any() else np.ones(T, dtype=bool)
+    if warm_start is not None and "shape" in warm_start and "scale" in warm_start:
+        shared_shape = np.asarray(warm_start["shape"], dtype=np.float32).reshape(1, -1)
+        shared_scale = np.asarray(warm_start["scale"], dtype=np.float32).reshape(1, -1)
+    else:
+        shared_shape = np.median(sam_init["shape"][vm_idx], axis=0, keepdims=True).astype(np.float32)
+        shared_scale = np.median(sam_init["scale"][vm_idx], axis=0, keepdims=True).astype(np.float32)
     stride = cfg.chunk_size - cfg.chunk_overlap
 
     grot_acc = np.zeros((T, 6), dtype=np.float64)
@@ -1195,6 +1252,14 @@ def optimize_sequence(
         e = min(T, s + cfg.chunk_size)
         sub_sam = {k: v[s:e] for k, v in sam_init.items()}
         sub_R = R_w2c[s:e] if R_w2c is not None else None
+        sub_vm = vm_full[s:e] if valid_mask is not None else None
+        sub_occ = occ_weight[s:e] if occ_weight is not None else None
+        sub_warm = None
+        if warm_start is not None:
+            sub_warm = {
+                k: (v[s:e] if isinstance(v, np.ndarray) and len(v) == T else v)
+                for k, v in warm_start.items()
+            }
         opt_w, _, _ = _optimize_window(
             mhr_model,
             sub_sam,
@@ -1214,6 +1279,10 @@ def optimize_sequence(
             freeze_identity=(ci > 0),
             scene_up_cam=scene_up_cam,
             scene_up_conf=scene_up_conf,
+            valid_mask=sub_vm,
+            occ_weight=sub_occ,
+            fixed_floor_cal=fixed_floor_cal,
+            warm_start=sub_warm,
         )
         if ci == 0:
             shared_shape = opt_w["shape"]
@@ -1299,18 +1368,22 @@ def optimize_sequence(
     rh_idx = mhr_model.right_heel_verts.cpu().numpy()
     rf_idx = mhr_model.right_fore_verts.cpu().numpy()
 
-    feet_visible_full = has_visible_feet(kp2d_mhr70)
-    floor_final = calibrate_floor_and_gravity(
-        verts_f[:, ls_idx],
-        verts_f[:, rs_idx],
-        k70_f,
-        R_w2c=R_w2c,
-        visual_roll_rad=visual_roll_rad,
-        visual_roll_conf=visual_roll_conf,
-        scene_up_cam=scene_up_cam,
-        scene_up_conf=scene_up_conf,
-        feet_visible=feet_visible_full,
-    )
+    feet_visible_full = has_visible_feet(kp2d_mhr70, valid_mask=vm_full if valid_mask is not None else None)
+    if fixed_floor_cal is not None:
+        floor_final = fixed_floor_cal
+    else:
+        floor_final = calibrate_floor_and_gravity(
+            verts_f[:, ls_idx],
+            verts_f[:, rs_idx],
+            k70_f,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            feet_visible=feet_visible_full,
+            valid_mask=vm_full if valid_mask is not None else None,
+        )
     contacts_final = classify_foot_contacts(
         verts_f[:, lh_idx],
         verts_f[:, lf_idx],
@@ -1325,6 +1398,7 @@ def optimize_sequence(
         fps=fps,
         R_w2c=R_w2c,
         feet_visible=feet_visible_full,
+        valid_mask=vm_full if valid_mask is not None else None,
     )
 
     opt_params = {
@@ -1344,3 +1418,655 @@ def optimize_sequence(
         "verts_cam_smooth": verts_f,
     }
     return opt_params, floor_final, contacts_final
+
+
+# ---- Multi-Person Scene Coupling: Cross-Person Occlusion & 3D Collision Avoidance ----
+
+# 16 anatomical collision spheres derived directly from MHR-70 camera-space keypoints:
+# (head, upper-chest, mid-torso, pelvis, L/R shoulders, L/R elbows, L/R wrists, L/R thighs, L/R knees, L/R ankles)
+_COLLISION_RADII = (
+    0.110,  # 0: head
+    0.160,  # 1: upper chest
+    0.160,  # 2: mid torso
+    0.160,  # 3: pelvis
+    0.105,  # 4: left shoulder
+    0.105,  # 5: right shoulder
+    0.080,  # 6: left elbow
+    0.080,  # 7: right elbow
+    0.065,  # 8: left wrist
+    0.065,  # 9: right wrist
+    0.100,  # 10: left mid-thigh
+    0.100,  # 11: right mid-thigh
+    0.085,  # 12: left knee
+    0.085,  # 13: right knee
+    0.070,  # 14: left ankle
+    0.070,  # 15: right ankle
+)
+# Higher weight on core body parts (head/chest/torso/pelvis) than distal limbs
+_COLLISION_WEIGHTS = (
+    1.25, 1.50, 1.50, 1.50,
+    1.10, 1.10, 0.85, 0.85,
+    0.65, 0.65, 1.00, 1.00,
+    0.85, 0.85, 0.70, 0.70,
+)
+
+
+def extract_collision_spheres(kps70: torch.Tensor) -> torch.Tensor:
+    """Compute 16 anatomical body-part collision sphere centers (..., 16, 3) from MHR-70 keypoints."""
+    sh_mid = 0.5 * (kps70[..., 5, :] + kps70[..., 6, :])
+    hip_mid = 0.5 * (kps70[..., 9, :] + kps70[..., 10, :])
+    mid_torso = 0.5 * (sh_mid + hip_mid)
+    l_thigh = 0.5 * (kps70[..., 9, :] + kps70[..., 11, :])
+    r_thigh = 0.5 * (kps70[..., 10, :] + kps70[..., 12, :])
+    return torch.stack(
+        [
+            kps70[..., 0, :],   # head
+            sh_mid,             # upper chest
+            mid_torso,          # mid torso
+            hip_mid,            # pelvis
+            kps70[..., 5, :],   # L shoulder
+            kps70[..., 6, :],   # R shoulder
+            kps70[..., 7, :],   # L elbow
+            kps70[..., 8, :],   # R elbow
+            kps70[..., 62, :],  # L wrist
+            kps70[..., 41, :],  # R wrist
+            l_thigh,            # L thigh
+            r_thigh,            # R thigh
+            kps70[..., 11, :],  # L knee
+            kps70[..., 12, :],  # R knee
+            kps70[..., 13, :],  # L ankle
+            kps70[..., 14, :],  # R ankle
+        ],
+        dim=-2,
+    )
+
+
+def compute_interperson_collision_loss(
+    kps70_list: list[torch.Tensor],
+    valid_masks: list[torch.Tensor],
+    margin_m: float = 0.0,
+) -> tuple[torch.Tensor, float, int]:
+    """Differentiable pairwise inter-person 3D sphere-penetration loss on co-visible frames.
+
+    Returns `(loss, max_penetration_m, num_colliding_frame_pairs)`.
+    Returns exact zero loss and zero gradient when no body-part spheres overlap.
+    """
+    N = len(kps70_list)
+    dev = kps70_list[0].device
+    zero = torch.tensor(0.0, device=dev, dtype=torch.float32)
+    if N < 2:
+        return zero, 0.0, 0
+
+    radii = torch.tensor(_COLLISION_RADII, device=dev, dtype=torch.float32)
+    pw = torch.tensor(_COLLISION_WEIGHTS, device=dev, dtype=torch.float32)
+    min_dist = radii[:, None] + radii[None, :] + float(margin_m)  # (16, 16)
+    pair_w = 0.5 * (pw[:, None] + pw[None, :])  # (16, 16)
+
+    spheres = [extract_collision_spheres(k) for k in kps70_list]  # each (T, 16, 3)
+    total_loss = zero
+    max_pen = 0.0
+    n_coll_frames = 0
+    n_pairs = 0
+
+    for i in range(N):
+        for j in range(i + 1, N):
+            co = valid_masks[i] & valid_masks[j]
+            if not bool(co.any()):
+                continue
+            n_pairs += 1
+            ci = spheres[i][co]  # (Tc, 16, 3)
+            cj = spheres[j][co]  # (Tc, 16, 3)
+            diff = ci[:, :, None, :] - cj[:, None, :, :]  # (Tc, 16, 16, 3)
+            dist = torch.sqrt(diff.square().sum(dim=-1) + 1e-8)  # (Tc, 16, 16)
+            pen = F.relu(min_dist[None, :, :] - dist)  # (Tc, 16, 16)
+            frame_max = pen.amax(dim=(-1, -2))
+            cur_max = float(frame_max.max().detach().item())
+            if cur_max > max_pen:
+                max_pen = cur_max
+            n_coll_frames += int((frame_max > 0.005).sum().detach().item())
+            total_loss = total_loss + (pair_w[None, :, :] * pen.square()).sum(dim=(-1, -2)).mean()
+
+    if n_pairs > 0:
+        total_loss = total_loss / float(n_pairs)
+    return total_loss, max_pen, n_coll_frames
+
+
+def compute_cross_person_occlusion_weights(
+    boxes_list: list[np.ndarray],
+    valid_masks: list[np.ndarray],
+    depths_list: list[np.ndarray],
+    kp2d_list: list[np.ndarray],
+    flip_err_list: list[np.ndarray],
+    proj_prior_2d_list: list[np.ndarray] | None = None,
+) -> list[np.ndarray]:
+    """Attenuate occluded background-person 2D keypoints that overlap a closer foreground person.
+
+    Prevents limb-snapping when a background dancer passes behind a foreground dancer:
+    - If person `i` is behind person `j` (`z_i > z_j + 0.15 m`) and keypoint `k` of `i` falls
+      inside `j`'s tightened box:
+        * Snapped onto `j`'s same joint or elevated Flip-TTA error -> strong attenuation (0.05..0.25)
+        * Otherwise occluded behind `j` -> gentle attenuation (0.55) so 3D prior + temporal smoothness hold!
+    """
+    N = len(boxes_list)
+    T = len(boxes_list[0]) if N > 0 else 0
+    weights = [np.ones((T, 70), dtype=np.float32) for _ in range(N)]
+    if N < 2 or T == 0:
+        return weights
+
+    for i in range(N):
+        vi = np.asarray(valid_masks[i], dtype=bool)
+        zi = np.asarray(depths_list[i], dtype=np.float32)
+        kpi = kp2d_list[i]  # (T, 70, 3)
+        fei = flip_err_list[i]  # (T, 70)
+        pri = proj_prior_2d_list[i] if proj_prior_2d_list is not None else None
+
+        for j in range(N):
+            if i == j:
+                continue
+            vj = np.asarray(valid_masks[j], dtype=bool)
+            zj = np.asarray(depths_list[j], dtype=np.float32)
+            bj = boxes_list[j]  # (T, 4)
+            kpj = kp2d_list[j]
+
+            # Background person i behind foreground person j by at least 15 cm
+            behind = vi & vj & (zi > zj + 0.15)
+            if not behind.any():
+                continue
+
+            for t in np.flatnonzero(behind):
+                # Quick 2D box overlap check before per-keypoint inspection
+                bi = boxes_list[i][t]
+                bx1, by1, bx2, by2 = bj[t]
+                if bi[2] <= bx1 or bx2 <= bi[0] or bi[3] <= by1 or by2 <= bi[1]:
+                    continue
+                # Tightened foreground torso/body core box (inset 10% X, 5% Y)
+                bw = bx2 - bx1
+                bh = by2 - by1
+                tx1, tx2 = bx1 + 0.10 * bw, bx2 - 0.10 * bw
+                ty1, ty2 = by1 + 0.05 * bh, by2 - 0.05 * bh
+                if tx2 <= tx1 or ty2 <= ty1:
+                    continue
+
+                xy_i = kpi[t, :, :2]  # (70, 2)
+                in_fg = (xy_i[:, 0] >= tx1) & (xy_i[:, 0] <= tx2) & (xy_i[:, 1] >= ty1) & (xy_i[:, 1] <= ty2)
+                if not in_fg.any():
+                    continue
+
+                # Check if background keypoint snapped onto foreground person's same joint
+                dist_to_j = np.linalg.norm(xy_i - kpj[t, :, :2], axis=-1)
+                snap_thresh = max(14.0, 0.045 * bh)
+                snapped = in_fg & (kpj[t, :, 2] > 0.30) & (dist_to_j < snap_thresh)
+                if pri is not None:
+                    dist_to_prior = np.linalg.norm(xy_i - pri[t], axis=-1)
+                    snapped = snapped & (dist_to_j < 0.70 * dist_to_prior)
+
+                high_flip = in_fg & (fei[t] > max(10.0, 0.025 * bh))
+                w_cur = weights[i][t]
+                w_cur[in_fg] = np.minimum(w_cur[in_fg], 0.55)
+                w_cur[high_flip] = np.minimum(w_cur[high_flip], 0.22)
+                w_cur[snapped] = np.minimum(w_cur[snapped], 0.05)
+
+    return weights
+
+
+def refine_multi_person_joint(
+    mhr_model: MHRBodyModel,
+    opt_params_list: list[dict[str, np.ndarray]],
+    kp2d_list: list[np.ndarray],
+    flip_err_list: list[np.ndarray],
+    boxes_list: list[np.ndarray],
+    valid_masks: list[np.ndarray],
+    occ_weights_list: list[np.ndarray],
+    contacts_list: list[ContactAnalysis],
+    shared_floor_cal: FloorCalibration,
+    K_fullimg: np.ndarray,
+    fps: float,
+    cfg: OptimizerConfig,
+    R_w2c: np.ndarray | None = None,
+    iters_joint: int = 65,
+    w_collision: float = 25000.0,
+) -> tuple[list[dict[str, np.ndarray]], dict[str, float | int]]:
+    """Joint GPU multi-person refinement resolving 3D inter-person collisions on the shared floor.
+
+    Skips immediately (zero perturbation) if no co-visible person pair penetrates by > 5 mm.
+    Preserves 2D reprojection, Stage-B poses, shared floor non-penetration, and temporal smoothness
+    while smoothly separating colliding body spheres (primarily along ambiguous camera depth Z).
+    """
+    N = len(opt_params_list)
+    T = len(kp2d_list[0]) if N > 0 else 0
+    dev = mhr_model.scale_mean.device
+    if N < 2 or T == 0 or iters_joint <= 0:
+        return opt_params_list, {"ran": False, "max_pen_before_mm": 0.0, "max_pen_after_mm": 0.0, "colliding_frames_before": 0, "colliding_frames_after": 0}
+
+    vm_tensors = [torch.from_numpy(np.asarray(v, dtype=bool)).to(dev) for v in valid_masks]
+    kps_before = [torch.from_numpy(p["kps70_cam"].astype(np.float32)).to(dev) for p in opt_params_list]
+    with torch.no_grad():
+        _, max_pen_before, coll_before = compute_interperson_collision_loss(kps_before, vm_tensors)
+
+    if max_pen_before <= 0.005:
+        return opt_params_list, {
+            "ran": False,
+            "max_pen_before_mm": round(max_pen_before * 1000.0, 2),
+            "max_pen_after_mm": round(max_pen_before * 1000.0, 2),
+            "colliding_frames_before": int(coll_before),
+            "colliding_frames_after": int(coll_before),
+        }
+
+    # Optimize in windows if T > chunk_size (rare, but keeps VRAM bounded cleanly)
+    win_sz = min(T, cfg.chunk_size)
+    stride = max(1, win_sz - cfg.chunk_overlap)
+    starts = list(range(0, T, stride))
+    if starts[-1] + win_sz < T:
+        starts.append(max(0, T - win_sz))
+
+    # Accumulate blended parameters per person
+    g6_acc = [np.zeros((T, 6), dtype=np.float64) for _ in range(N)]
+    bp_acc = [np.zeros((T, 130), dtype=np.float64) for _ in range(N)]
+    ct_acc = [np.zeros((T, 3), dtype=np.float64) for _ in range(N)]
+    w_acc = np.zeros(T, dtype=np.float64)
+
+    all_sole_idx = torch.cat([mhr_model.left_sole_verts, mhr_model.right_sole_verts], dim=0)
+    up0 = torch.from_numpy(shared_floor_cal.up_cam.astype(np.float32)).to(dev)
+    floor_d = float(shared_floor_cal.floor_d)
+    dt_scale = (fps / 30.0) ** 2
+
+    for s in starts:
+        e = min(T, s + win_sz)
+        L = e - s
+        K_w = torch.from_numpy(K_fullimg[s:e].astype(np.float32)).to(dev)
+        fx, fy, cx, cy = K_w[:, 0, 0:1], K_w[:, 1, 1:2], K_w[:, 0, 2:3], K_w[:, 1, 2:3]
+        if R_w2c is not None:
+            Rt = torch.from_numpy(R_w2c[s:e].astype(np.float32)).to(dev)
+            up_t = torch.einsum("tij,j->ti", Rt, up0)
+        else:
+            up_t = up0[None, :].expand(L, -1)
+
+        # Build per-person trainable variables initialized at Stage B
+        g6_opts, g6_refs = [], []
+        bpr_opts, bpr_refs, bpt_froz = [], [], []
+        ct_opts, ct_refs = [], []
+        sh_froz, sc_froz, hand_froz = [], [], []
+        kp2d_tgts, w2d_list, bbox_hs, vm_w, vm_f, grounded_w = [], [], [], [], [], []
+        param_groups = []
+
+        for i in range(N):
+            p = opt_params_list[i]
+            ge_i = torch.from_numpy(p["global_rot"][s:e].astype(np.float32)).to(dev)
+            g6_ref = rotmat_to_rot6d(zyx_euler_to_rotmat(ge_i)).detach()
+            g6_opt = g6_ref.clone().requires_grad_(True)
+            bp_full = torch.from_numpy(p["body_pose"][s:e].astype(np.float32)).to(dev)
+            bpr_ref = bp_full[:, :124].detach()
+            bpr_opt = bpr_ref.clone().requires_grad_(True)
+            bpt_f = bp_full[:, 124:130].detach()
+            ct_ref = torch.from_numpy(p["cam_t"][s:e].astype(np.float32)).to(dev)
+            ct_opt = ct_ref.clone().requires_grad_(True)
+
+            g6_opts.append(g6_opt)
+            g6_refs.append(g6_ref)
+            bpr_opts.append(bpr_opt)
+            bpr_refs.append(bpr_ref)
+            bpt_froz.append(bpt_f)
+            ct_opts.append(ct_opt)
+            ct_refs.append(ct_ref)
+            sh_froz.append(torch.from_numpy(p["shape"].astype(np.float32)).to(dev))
+            sc_froz.append(torch.from_numpy(p["scale"].astype(np.float32)).to(dev))
+            hand_froz.append(torch.from_numpy(p["hand"][s:e].astype(np.float32)).to(dev))
+
+            kp_t = torch.from_numpy(kp2d_list[i][s:e, :, :2].astype(np.float32)).to(dev)
+            conf_t = torch.from_numpy(kp2d_list[i][s:e, :, 2].astype(np.float32)).to(dev)
+            ferr_t = torch.from_numpy(flip_err_list[i][s:e].astype(np.float32)).to(dev)
+            bh_t = torch.from_numpy((boxes_list[i][s:e, 3] - boxes_list[i][s:e, 1]).astype(np.float32)).to(dev).clamp(min=32.0)
+            occ_t = torch.from_numpy(occ_weights_list[i][s:e].astype(np.float32)).to(dev)
+            vm_i = vm_tensors[i][s:e]
+            vm_fi = vm_i.float()
+            w2d_i = _keypoint_weights(conf_t, ferr_t, bh_t, dev) * occ_t * vm_fi[:, None]
+
+            kp2d_tgts.append(kp_t)
+            w2d_list.append(w2d_i)
+            bbox_hs.append(bh_t)
+            vm_w.append(vm_i)
+            vm_f.append(vm_fi)
+            gr_i = torch.from_numpy(contacts_list[i].foot_contact[s:e].any(axis=1).astype(np.float32)).to(dev) * vm_fi
+            grounded_w.append(gr_i)
+
+            z_med = float(ct_ref[vm_i, 2].median().item()) if bool(vm_i.any()) else 4.0
+            z_lr = float(np.clip(z_med / 4.5, 1.0, 4.0))
+            param_groups.extend(
+                [
+                    {"params": [ct_opt], "lr": 0.015 * z_lr},
+                    {"params": [g6_opt], "lr": 0.008},
+                    {"params": [bpr_opt], "lr": 0.010},
+                ]
+            )
+
+        base_lrs = [pg["lr"] for pg in param_groups]
+        opt_j = torch.optim.Adam(param_groups)
+
+        for it in range(iters_joint):
+            opt_j.zero_grad(set_to_none=True)
+            k70_cur: list[torch.Tensor] = []
+            loss_indiv = torch.tensor(0.0, device=dev)
+
+            for i in range(N):
+                ge_i, _ = rot6d_to_zyx_euler(g6_opts[i])
+                bp_i = torch.cat([bpr_opts[i], bpt_froz[i]], dim=1)
+                out_i = mhr_model(
+                    ge_i,
+                    bp_i,
+                    hand_froz[i],
+                    sc_froz[i],
+                    sh_froz[i],
+                    cam_t=ct_opts[i],
+                    apply_correctives=False,
+                    camera_frame=True,
+                    return_verts=True,
+                    return_jrots=False,
+                )
+                k70 = out_i["kps70"]
+                verts = out_i["verts"]
+                k70_cur.append(k70)
+
+                # 2D reprojection preservation (keeps meshes locked to pixels while pushing along ray Z!)
+                z_safe = k70[..., 2].clamp(min=0.25)
+                k2d = torch.stack([fx * k70[..., 0] / z_safe + cx, fy * k70[..., 1] / z_safe + cy], dim=-1)
+                r2d = (k2d - kp2d_tgts[i]) / bbox_hs[i][:, None, None]
+                l_2d = (w2d_list[i] * _gmof(r2d, 0.055)).mean() * cfg.w_reproj
+
+                # Gentle anchor to Stage-B solution (so only colliding frames/people move!)
+                l_anc = (
+                    F.huber_loss(ct_opts[i], ct_refs[i], delta=0.08) * 180.0
+                    + F.huber_loss(bpr_opts[i], bpr_refs[i], delta=0.20) * 180.0
+                    + F.huber_loss(g6_opts[i], g6_refs[i], delta=0.15) * 220.0
+                    + mhr_model.limit_loss(out_i["model_params"]) * cfg.w_limits
+                )
+
+                # Shared floor non-penetration & grounded sole height preservation
+                sole_v = verts[:, all_sole_idx]
+                h_sole = torch.einsum("tvc,tc->tv", sole_v, up_t) - floor_d
+                l_pen = (vm_f[i][:, None] * F.relu(-h_sole).square()).mean() * cfg.w_floor_pen
+                w_min = torch.softmax(-h_sole * 60.0, dim=-1)
+                h_min = (w_min * h_sole).sum(dim=-1)
+                l_gr = (grounded_w[i] * h_min.square()).mean() * 2500.0
+
+                # Temporal smoothness so depth separation propagates cleanly without frame pops
+                l_tmp = torch.tensor(0.0, device=dev)
+                if L >= 2:
+                    vel_t = ct_opts[i][1:] - ct_opts[i][:-1]
+                    l_tmp = l_tmp + vel_t[:, 2].square().mean() * (800.0 * (fps / 30.0))
+                if L >= 3:
+                    acc_t = ct_opts[i][2:] - 2.0 * ct_opts[i][1:-1] + ct_opts[i][:-2]
+                    l_tmp = l_tmp + (acc_t[:, :2].square().mean() * 0.4 + acc_t[:, 2].square().mean() * 1.8) * (
+                        cfg.w_acc_camt * dt_scale
+                    )
+                    acc_b = bpr_opts[i][2:] - 2.0 * bpr_opts[i][1:-1] + bpr_opts[i][:-2]
+                    l_tmp = l_tmp + F.huber_loss(acc_b, torch.zeros_like(acc_b), delta=0.05) * (cfg.w_acc_pose * dt_scale)
+
+                loss_indiv = loss_indiv + l_2d + l_anc + l_pen + l_gr + l_tmp
+
+            l_coll, _, _ = compute_interperson_collision_loss(k70_cur, vm_w, margin_m=0.015)
+            total = (loss_indiv / float(N)) + l_coll * w_collision
+            total.backward()
+            decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, iters_joint)))
+            for pg, blr in zip(opt_j.param_groups, base_lrs, strict=True):
+                pg["lr"] = blr * (0.08 + 0.92 * decay)
+            opt_j.step()
+
+        win_w = np.ones(L, dtype=np.float64)
+        if s > 0:
+            ramp = min(cfg.chunk_overlap, L)
+            win_w[:ramp] = np.linspace(0.05, 1.0, ramp)
+        if e < T:
+            ramp = min(cfg.chunk_overlap, L)
+            win_w[-ramp:] = np.linspace(1.0, 0.05, ramp)
+        w_acc[s:e] += win_w
+
+        with torch.no_grad():
+            for i in range(N):
+                g6_acc[i][s:e] += win_w[:, None] * g6_opts[i].detach().cpu().numpy()
+                bp_i = torch.cat([bpr_opts[i], bpt_froz[i]], dim=1).detach().cpu().numpy()
+                bp_acc[i][s:e] += win_w[:, None] * bp_i
+                ct_acc[i][s:e] += win_w[:, None] * ct_opts[i].detach().cpu().numpy()
+
+    # Write updated parameters & re-evaluate keypoints to measure final penetration
+    updated_list: list[dict[str, np.ndarray]] = []
+    kps_after: list[torch.Tensor] = []
+    with torch.no_grad():
+        for i in range(N):
+            p_new = dict(opt_params_list[i])
+            g6_f = torch.from_numpy((g6_acc[i] / w_acc[:, None]).astype(np.float32)).to(dev)
+            ge_f, _ = rot6d_to_zyx_euler(g6_f)
+            bp_f = (bp_acc[i] / w_acc[:, None]).astype(np.float32)
+            ct_f = (ct_acc[i] / w_acc[:, None]).astype(np.float32)
+            p_new["global_rot"] = ge_f.cpu().numpy().astype(np.float32)
+            p_new["body_pose"] = bp_f
+            p_new["cam_t"] = ct_f
+
+            # Quick chunked forward for collision metric verification
+            sh_t = torch.from_numpy(p_new["shape"].astype(np.float32)).to(dev)
+            sc_t = torch.from_numpy(p_new["scale"].astype(np.float32)).to(dev)
+            k_chunks = []
+            for cs in range(0, T, 256):
+                ce = min(T, cs + 256)
+                o = mhr_model(
+                    ge_f[cs:ce],
+                    torch.from_numpy(bp_f[cs:ce]).to(dev),
+                    torch.from_numpy(p_new["hand"][cs:ce]).to(dev),
+                    sc_t,
+                    sh_t,
+                    cam_t=torch.from_numpy(ct_f[cs:ce]).to(dev),
+                    apply_correctives=False,
+                    camera_frame=True,
+                    return_verts=False,
+                    return_jrots=False,
+                )
+                k_chunks.append(o["kps70"])
+            k_all = torch.cat(k_chunks, dim=0)
+            p_new["kps70_cam"] = k_all.cpu().numpy().astype(np.float32)
+            kps_after.append(k_all)
+            updated_list.append(p_new)
+
+        _, max_pen_after, coll_after = compute_interperson_collision_loss(kps_after, vm_tensors)
+
+    diag = {
+        "ran": True,
+        "max_pen_before_mm": round(max_pen_before * 1000.0, 2),
+        "max_pen_after_mm": round(max_pen_after * 1000.0, 2),
+        "colliding_frames_before": int(coll_before),
+        "colliding_frames_after": int(coll_after),
+    }
+    return updated_list, diag
+
+
+def optimize_multi_person_scene(
+    mhr_model: MHRBodyModel,
+    sam_inits: list[dict[str, np.ndarray]],
+    kp2d_list: list[np.ndarray],
+    flip_err_list: list[np.ndarray],
+    boxes_list: list[np.ndarray],
+    valid_masks: list[np.ndarray],
+    K_fullimg: np.ndarray,
+    fps: float,
+    cfg: OptimizerConfig,
+    R_w2c: np.ndarray | None,
+    visual_roll_rad: float | None,
+    visual_roll_conf: float,
+    shoe_flow_px_list: list[np.ndarray],
+    shoe_flow_valid_list: list[np.ndarray],
+    scene_up_cam: np.ndarray | None = None,
+    scene_up_conf: float = 0.0,
+    interperson_collision: bool = True,
+) -> tuple[list[dict[str, np.ndarray]], FloorCalibration, list[ContactAnalysis], dict[str, float | int]]:
+    """Jointly optimize N >= 1 people on ONE shared floor plane with occlusion & collision coupling.
+
+    Pipeline stages:
+      1. Cross-person 2D foreground-occlusion weight estimation (prevents limb-snapping).
+      2. Stage A kinematic alignment & single-identity lock per person (zero smoothing yet).
+      3. Pooled multi-person shared floor-plane calibration (`calibrate_shared_floor_and_gravity`).
+      4. Stage B physics & shared-floor grounding per person (all locked onto the exact same floor!).
+      5. Joint GPU inter-person 3D collision avoidance (when N >= 2 and interpenetration > 5 mm).
+      6. Stage C dedicated hand & wrist polish per person + final matched incam/global mesh evaluation.
+    """
+    N = len(sam_inits)
+    if N == 1:
+        opt_p, fl, ca = optimize_sequence(
+            mhr_model=mhr_model,
+            sam_init=sam_inits[0],
+            kp2d_mhr70=kp2d_list[0],
+            flip_err=flip_err_list[0],
+            boxes=boxes_list[0],
+            K_fullimg=K_fullimg,
+            fps=fps,
+            cfg=cfg,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            shoe_flow_px=shoe_flow_px_list[0],
+            shoe_flow_valid=shoe_flow_valid_list[0],
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            valid_mask=valid_masks[0],
+        )
+        return [opt_p], fl, [ca], {"ran": False, "max_pen_before_mm": 0.0, "max_pen_after_mm": 0.0, "colliding_frames_before": 0, "colliding_frames_after": 0}
+
+    # 1. Initial cross-person 2D foreground occlusion attenuation from SAM-3D-Body depth ordering
+    init_depths = [s["pred_cam_t"][:, 2] for s in sam_inits]
+    init_projs = [s["pred_keypoints_2d"] for s in sam_inits]
+    occ_weights = compute_cross_person_occlusion_weights(
+        boxes_list, valid_masks, init_depths, kp2d_list, flip_err_list, proj_prior_2d_list=init_projs
+    )
+
+    # 2. Stage A per person (locks shape/scale & kinematics; defer Stage B & C until shared floor exists!)
+    cfg_a = OptimizerConfig(**{**cfg.__dict__, "iters_stage2": 0, "iters_stage3": 0, "smooth_incam_s": 0.0, "smooth_global_s": 0.0})
+    stage_a_list: list[dict[str, np.ndarray]] = []
+    ls_idx = mhr_model.left_sole_verts.cpu().numpy()
+    rs_idx = mhr_model.right_sole_verts.cpu().numpy()
+    left_soles_a: list[np.ndarray] = []
+    right_soles_a: list[np.ndarray] = []
+    kps70_a: list[np.ndarray] = []
+    feet_vis_list: list[bool] = []
+
+    for i in range(N):
+        opt_a, _, _ = optimize_sequence(
+            mhr_model=mhr_model,
+            sam_init=sam_inits[i],
+            kp2d_mhr70=kp2d_list[i],
+            flip_err=flip_err_list[i],
+            boxes=boxes_list[i],
+            K_fullimg=K_fullimg,
+            fps=fps,
+            cfg=cfg_a,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            shoe_flow_px=shoe_flow_px_list[i],
+            shoe_flow_valid=shoe_flow_valid_list[i],
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            valid_mask=valid_masks[i],
+            occ_weight=occ_weights[i],
+        )
+        stage_a_list.append(opt_a)
+        left_soles_a.append(opt_a["verts_cam"][:, ls_idx])
+        right_soles_a.append(opt_a["verts_cam"][:, rs_idx])
+        kps70_a.append(opt_a["kps70_cam"])
+        feet_vis_list.append(has_visible_feet(kp2d_list[i], valid_mask=valid_masks[i]))
+
+    # 3. Calibrate ONE shared floor plane pooling all visible standing soles across ALL N people!
+    shared_floor = calibrate_shared_floor_and_gravity(
+        left_soles_a,
+        right_soles_a,
+        kps70_a,
+        valid_masks=valid_masks,
+        feet_visible_list=feet_vis_list,
+        R_w2c=R_w2c,
+        visual_roll_rad=visual_roll_rad,
+        visual_roll_conf=visual_roll_conf,
+        scene_up_cam=scene_up_cam,
+        scene_up_conf=scene_up_conf,
+    )
+
+    # Refresh cross-person occlusion weights using refined Stage-A depths
+    a_depths = [p["cam_t"][:, 2] for p in stage_a_list]
+    occ_weights = compute_cross_person_occlusion_weights(
+        boxes_list, valid_masks, a_depths, kp2d_list, flip_err_list, proj_prior_2d_list=init_projs
+    )
+
+    # 4. Stage B per person locked onto `shared_floor` (defer Stage C & final smoothing until after collision pass)
+    cfg_b = OptimizerConfig(**{**cfg.__dict__, "iters_stage1": 0, "iters_stage3": 0, "smooth_incam_s": 0.0, "smooth_global_s": 0.0})
+    stage_b_list: list[dict[str, np.ndarray]] = []
+    contacts_b_list: list[ContactAnalysis] = []
+    for i in range(N):
+        opt_b, _, ca_b = optimize_sequence(
+            mhr_model=mhr_model,
+            sam_init=sam_inits[i],
+            kp2d_mhr70=kp2d_list[i],
+            flip_err=flip_err_list[i],
+            boxes=boxes_list[i],
+            K_fullimg=K_fullimg,
+            fps=fps,
+            cfg=cfg_b,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            shoe_flow_px=shoe_flow_px_list[i],
+            shoe_flow_valid=shoe_flow_valid_list[i],
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            valid_mask=valid_masks[i],
+            occ_weight=occ_weights[i],
+            fixed_floor_cal=shared_floor,
+            warm_start=stage_a_list[i],
+        )
+        stage_b_list.append(opt_b)
+        contacts_b_list.append(ca_b)
+
+    # 5. Joint inter-person 3D collision avoidance on shared floor
+    if interperson_collision:
+        stage_b_list, coll_diag = refine_multi_person_joint(
+            mhr_model=mhr_model,
+            opt_params_list=stage_b_list,
+            kp2d_list=kp2d_list,
+            flip_err_list=flip_err_list,
+            boxes_list=boxes_list,
+            valid_masks=valid_masks,
+            occ_weights_list=occ_weights,
+            contacts_list=contacts_b_list,
+            shared_floor_cal=shared_floor,
+            K_fullimg=K_fullimg,
+            fps=fps,
+            cfg=cfg,
+            R_w2c=R_w2c,
+        )
+    else:
+        coll_diag = {"ran": False, "max_pen_before_mm": 0.0, "max_pen_after_mm": 0.0, "colliding_frames_before": 0, "colliding_frames_after": 0}
+
+    # 6. Stage C dedicated hand & wrist polish per person + final matched incam/global mesh evaluation
+    cfg_c = OptimizerConfig(**{**cfg.__dict__, "iters_stage1": 0, "iters_stage2": 0})
+    final_opt_list: list[dict[str, np.ndarray]] = []
+    final_contacts_list: list[ContactAnalysis] = []
+    for i in range(N):
+        opt_f, _, ca_f = optimize_sequence(
+            mhr_model=mhr_model,
+            sam_init=sam_inits[i],
+            kp2d_mhr70=kp2d_list[i],
+            flip_err=flip_err_list[i],
+            boxes=boxes_list[i],
+            K_fullimg=K_fullimg,
+            fps=fps,
+            cfg=cfg_c,
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            shoe_flow_px=shoe_flow_px_list[i],
+            shoe_flow_valid=shoe_flow_valid_list[i],
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            valid_mask=valid_masks[i],
+            occ_weight=occ_weights[i],
+            fixed_floor_cal=shared_floor,
+            warm_start=stage_b_list[i],
+        )
+        final_opt_list.append(opt_f)
+        final_contacts_list.append(ca_f)
+
+    return final_opt_list, shared_floor, final_contacts_list, coll_diag

@@ -31,7 +31,8 @@ SHA256: dict[str, str] = {
     "sam-3d-body-dinov3/assets/mhr_model.pt": "352e271a6c42729c68554ceaea0c955e866970160c31e35506d782dc0f7377bc",
 }
 
-ALL_COMPONENTS = ("yolo11x", "yolo11m", "sapiens2", "sam3db", "moge2", "sam3db_repo")
+ALL_COMPONENTS = ("detector", "sapiens2", "sam3db", "moge2", "sam3db_repo")
+OPTIONAL_COMPONENTS = ("yolo11x", "yolo11m", "fasterrcnn_v2")
 
 
 def sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
@@ -112,7 +113,14 @@ def download_models(
     results: dict[str, str] = {}
 
     for comp in components:
-        if comp in ("yolo11x", "yolo11m"):
+        if comp in ("detector", "fasterrcnn_v2"):
+            import torchvision.models.detection as tv_det
+
+            log.info("Caching torchvision Faster R-CNN ResNet50-FPN v2 (BSD-3-Clause) weights...")
+            tv_det.fasterrcnn_resnet50_fpn_v2(weights=tv_det.FasterRCNN_ResNet50_FPN_V2_Weights.COCO_V1)
+            results[comp] = "torchvision:FasterRCNN_ResNet50_FPN_V2_Weights.COCO_V1"
+
+        elif comp in ("yolo11x", "yolo11m"):
             rel = f"yolo/{comp}.pt"
             dst = root / rel
             if not _verify_or_skip(dst, rel, verify):
@@ -161,6 +169,7 @@ def download_models(
                 subprocess.run(["git", "clone", "--depth", "1", SAM3D_GIT_URL, str(dst)], check=True)
                 results[comp] = str(dst)
         else:
-            raise ValueError(f"Unknown model component: {comp!r}. Choose from {ALL_COMPONENTS}.")
+            valid = ALL_COMPONENTS + OPTIONAL_COMPONENTS
+            raise ValueError(f"Unknown model component: {comp!r}. Choose from {valid}.")
 
     return results

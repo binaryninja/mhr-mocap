@@ -85,19 +85,28 @@ class Assets:
             return True
         return self.sam3db_repo is not None and (self.sam3db_repo / "sam_3d_body").is_dir()
 
-    def check(self, detector: str = "yolo11x", pose_backend: str = "sapiens2") -> None:
+    def check(self, detector: str = "fasterrcnn_v2", pose_backend: str = "sapiens2") -> None:
+        from mhr_mocap.tracker import LEGACY_YOLO_DETECTORS
+
         required: dict[str, Path] = {
-            "YOLO person detector": self.yolo(detector),
             "SAM 3D Body checkpoint": self.sam_3d_body / "model.ckpt",
             "SAM 3D Body config": self.sam_3d_body / "model_config.yaml",
             "MHR body model": self.mhr_model,
         }
+        if detector in LEGACY_YOLO_DETECTORS:
+            required["YOLO person detector (optional legacy)"] = self.yolo(detector)
         if pose_backend == "sapiens2":
             required["Sapiens2-1B pose weights"] = self.sapiens2
         else:
             raise ValueError(f"Unsupported pose_backend: {pose_backend}")
 
         missing = [f"  - {k}: {v}" for k, v in required.items() if not v.exists()]
+        if detector in ("fasterrcnn_v2", "fasterrcnn_v2_fast", "fcos") and importlib.util.find_spec("torchvision") is None:
+            missing.append("  - torchvision Python package (required for default permissive detector)")
+        if detector in ("rtdetrv2_r50", "rtdetrv2_r101") and importlib.util.find_spec("transformers") is None:
+            missing.append("  - transformers Python package (required for RT-DETRv2 detector)")
+        if detector in LEGACY_YOLO_DETECTORS and importlib.util.find_spec("ultralytics") is None:
+            missing.append("  - ultralytics Python package (required for legacy YOLO detector)")
         if not self.sam3db_available():
             missing.append(f"  - SAM 3D Body package/repo: {self.sam3db_repo}")
         if missing:

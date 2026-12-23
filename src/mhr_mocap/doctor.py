@@ -63,13 +63,13 @@ def run_doctor(assets: Assets | None = None) -> dict:
         if not binaries[req_bin]:
             errors.append(f"Required system binary missing from PATH: {req_bin}")
 
-    # Python dependencies
+    # Python dependencies (100% permissive defaults; zero AGPL required)
     required_pkgs = {
         "numpy": _pkg_version("numpy"),
         "scipy": _pkg_version("scipy"),
         "cv2": _pkg_version("cv2", "opencv-python"),
+        "torchvision": _pkg_version("torchvision"),
         "safetensors": _pkg_version("safetensors"),
-        "ultralytics": _pkg_version("ultralytics"),
         "pycolmap": _pkg_version("pycolmap"),
         "roma": _pkg_version("roma"),
         "sapiens": _pkg_version("sapiens"),
@@ -77,6 +77,8 @@ def run_doctor(assets: Assets | None = None) -> dict:
     }
     optional_pkgs = {
         "nvdiffrast": _pkg_version("nvdiffrast"),
+        "transformers": _pkg_version("transformers"),
+        "ultralytics": _pkg_version("ultralytics"),
         "fastapi": _pkg_version("fastapi"),
         "uvicorn": _pkg_version("uvicorn"),
     }
@@ -92,10 +94,8 @@ def run_doctor(assets: Assets | None = None) -> dict:
     if not moge_ok:
         warnings.append("Vendored MoGe-2 package not found; auto-FOV and scene floor prior disabled.")
 
-    # Checkpoint files
+    # Checkpoint files (default detector is torchvision Faster R-CNN v2 cached automatically in torch hub)
     ckpts = {
-        "yolo11x": assets.root / "yolo" / "yolo11x.pt",
-        "yolo11m": assets.root / "yolo" / "yolo11m.pt",
         "sapiens2_1b": assets.sapiens2,
         "sam3db_ckpt": assets.sam_3d_body / "model.ckpt",
         "sam3db_cfg": assets.sam_3d_body / "model_config.yaml",
@@ -109,8 +109,6 @@ def run_doctor(assets: Assets | None = None) -> dict:
             "exists": exists,
             "size_mb": round(p.stat().st_size / (1024 * 1024), 1) if exists else 0.0,
         }
-    if not (ckpt_status["yolo11x"]["exists"] or ckpt_status["yolo11m"]["exists"]):
-        errors.append(f"No YOLO11 detector weights found under {assets.root / 'yolo'}")
     for req_k in ("sapiens2_1b", "sam3db_ckpt", "sam3db_cfg", "mhr_model"):
         if not ckpt_status[req_k]["exists"]:
             errors.append(f"Missing checkpoint `{req_k}` at {ckpt_status[req_k]['path']}")

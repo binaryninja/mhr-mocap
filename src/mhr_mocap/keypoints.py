@@ -198,11 +198,32 @@ class Sapiens2Detector70:
         return out
 
     @torch.inference_mode()
-    def __call__(self, frame_dir: Path | str, boxes: np.ndarray) -> dict[str, np.ndarray]:
-        """Return {'kp2d': (T, 70, 3) [x, y, score], 'flip_err': (T, 70) pixel disagreement}."""
+    def __call__(
+        self,
+        frame_dir: Path | str,
+        boxes: np.ndarray,
+        valid_mask: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Return {'kp2d': (T, 70, 3) [x, y, score], 'flip_err': (T, 70) pixel disagreement}.
+
+        When `valid_mask` (T,) bool is provided, GPU inference runs ONLY on active frames;
+        inactive frames have score=0.0 and flip_err=0.0.
+        """
         paths = frame_paths(frame_dir)
         T = len(boxes)
-        dataset = _CropDataset(paths, boxes.astype(np.float32), self.pipeline, self.preprocessor)
+        if valid_mask is None:
+            active_idxs = np.arange(T, dtype=np.int64)
+        else:
+            active_idxs = np.flatnonzero(np.asarray(valid_mask, dtype=bool))
+
+        kp2d = np.zeros((T, 70, 3), dtype=np.float32)
+        flip_err = np.zeros((T, 70), dtype=np.float32)
+        if len(active_idxs) == 0:
+            return {"kp2d": kp2d, "flip_err": flip_err}
+
+        active_paths = [paths[int(i)] for i in active_idxs]
+        active_boxes = boxes[active_idxs].astype(np.float32)
+        dataset = _CropDataset(active_paths, active_boxes, self.pipeline, self.preprocessor)
         loader = torch.utils.data.DataLoader(
             dataset,
             batch_size=self.batch_size,
@@ -211,11 +232,11 @@ class Sapiens2Detector70:
             collate_fn=_collate,
             **({"prefetch_factor": 2} if self.num_workers else {}),
         )
-        kp2d = np.empty((T, 70, 3), dtype=np.float32)
-        flip_err = np.zeros((T, 70), dtype=np.float32)
+        kp2d_act = np.empty((len(active_idxs), 70, 3), dtype=np.float32)
+        flip_err_act = np.zeros((len(active_idxs), 70), dtype=np.float32)
         cursor = 0
         desc = f"Sapiens2-1B ({self.resolution}{'+TTA' if self.flip_tta else ''})"
-        with tqdm(total=T, desc=desc, unit="frame") as pbar:
+        with tqdm(total=len(active_idxs), desc=desc, unit="frame") as pbar:
             for batch in loader:
                 inp = batch["inputs"].to(self.device).half()
                 metas = batch["metas"]
@@ -234,14 +255,16 @@ class Sapiens2Detector70:
                     pts_a = self._to_image_coords(k_a, s_a, metas)
                     # Use averaged heatmap location, conservative score
                     pts_a[..., 2] = np.minimum(pts_a[..., 2], 0.5 * (pts_o[..., 2] + pts_f[..., 2]))
-                    kp2d[cursor : cursor + B] = pts_a
-                    flip_err[cursor : cursor + B] = np.linalg.norm(pts_o[..., :2] - pts_f[..., :2], axis=-1)
+                    kp2d_act[cursor : cursor + B] = pts_a
+                    flip_err_act[cursor : cursor + B] = np.linalg.norm(pts_o[..., :2] - pts_f[..., :2], axis=-1)
                 else:
                     hm = self.model(inp)[:, :70].float()
                     k, s = _decode_udp_gpu(hm, self.codec)
-                    kp2d[cursor : cursor + B] = self._to_image_coords(k, s, metas)
+                    kp2d_act[cursor : cursor + B] = self._to_image_coords(k, s, metas)
                 cursor += B
                 pbar.update(B)
+        kp2d[active_idxs] = kp2d_act
+        flip_err[active_idxs] = flip_err_act
         return {"kp2d": kp2d, "flip_err": flip_err}
 
 

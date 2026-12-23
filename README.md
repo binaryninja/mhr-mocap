@@ -2,7 +2,7 @@
 
 **World-grounded differentiable 3D human body, foot, and hand motion capture on Meta MHR — with zero SMPL-X or MANO registration files required.**
 
-`mhr-mocap` is a standalone, GPU-accelerated production pipeline and drop-in ExMR replacement. It combines **YOLO11 + ByteTrack**, **MoGe-2** automatic camera FOV & floor-normal calibration, **Sapiens2-1B** (all 70 whole-body + foot + finger keypoints with Flip-TTA), **SAM 3D Body** (body + dedicated left/right hand decoders with Flip-TTA-anchored hand boxes and scale fusion), **gravity-anchored visual odometry**, and a **3-stage differentiable PyTorch MHR bundle adjuster** (kinematics → floor/ballistic physics → dedicated Stage-C wrist & 54-DOF finger polish).
+`mhr-mocap` is a standalone, GPU-accelerated production pipeline and drop-in ExMR replacement supporting both **single-person** (default) and **coupled multi-person** 3D capture. It combines permissive **Faster R-CNN v2 (`torchvision`, BSD-3-Clause) + pure-Python Kalman ByteTrack** (zero AGPL dependencies by default), **MoGe-2** automatic camera FOV & multi-person-masked floor-normal calibration, **Sapiens2-1B** (all 70 whole-body + foot + finger keypoints with Flip-TTA), **SAM 3D Body** (body + dedicated left/right hand decoders with Flip-TTA-anchored hand boxes and scale fusion), **gravity-anchored visual odometry**, and a **differentiable PyTorch MHR bundle adjuster** (kinematics → shared floor/ballistic physics → joint inter-person 3D collision avoidance → dedicated Stage-C wrist & 54-DOF finger polish).
 
 <p align="center">
   <img src="docs/assets/running_man_exmr_vs_mhr_mocap.gif" alt="ExMR vs mhr-mocap — Running Man animated comparison" width="800" />
@@ -21,18 +21,19 @@
   - **Body & Feet** (held-out RTMW-x + optical flow across 1,258 dance frames): **-42%** all-joint error (`14.70 → 8.58 px`), **-46%** foot error (`15.30 → 8.26 px`), **-43%** leg error (`19.64 → 11.17 px`), **-41%** arm error (`15.35 → 9.08 px`), **-64%** grounded vertical drift (`11.98 → 4.27 cm`), **-14%** planted foot skate (`0.511 → 0.439 m/s`), **smoother 3D global motion** (`11.01 → 10.52 m/s²` accel, `214.1 → 196.8 m/s³` jerk), **2.1×** tighter gravity (`1.88° → 0.90°`), and **`0.00 mm`** floor penetration — winning **every metric on 6/6 clips**.
   - **Hands & Fingers** (6 expressive dance clips = 4 dev + 2 strictly unseen holdout, 900 frames, held-out RTMW-x 42-hand keypoints): beats ExMR on **all 7/7 metrics across all 6/6 clips (42/42 wins)** — **-53%** wrist error (`13.23 → 6.17 px`), **-43%** 42-joint hand error (`19.20 → 10.98 px`), **-27%** wrist-relative finger error (`15.78 → 11.58 px`), **-32%** fingertip error (`18.91 → 12.90 px`), and dramatically **smoother 3D fingers** (`12.16 → 9.26 m/s²` accel **-24%**, `297.3 → 229.8 m/s³` jerk **-23%**), while outperforming raw 2D Sapiens2-1B on all finger metrics.
 - **Preserves sliding shuffles, airborne hops & cropped-leg upper-body clips:** 3-state physical sole contact (`airborne` / `planted` / `sliding`) distinguishes moonwalks/slides from planted stances, enforces Newton's 1st & 2nd Laws during flight, compensates camera dolly velocity during moving-camera hops (`W-MPJPE₁₀₀ 80.95 mm`, `1.835 vs 1.856 m` travel), and automatically disables floor grounding when feet are cropped out of frame.
-- **100% local, zero SMPL-X/MANO registration, production-ready:** No 20 s hosted upload limits; exports drop-in ExMR `results.npz` / `results.pt`, 55-joint BVH (`< 0.5 mm` FK error, Blender-ready), AMASS `.npz`, resumable batch CLI (verified across 16 consecutive videos in one process), Docker image, and a FastAPI async job server with SQLite persistence and HMAC-SHA256 webhooks.
+- **Coupled multi-person 3D capture in ONE shared world frame (`--multi-person` / `--max-people N`):** Tracks multiple subjects (including people entering/leaving mid-clip) with pure-Python Kalman ByteTrack, masks all people out of scene floor & VO calibration, calibrates ONE shared floor plane, attenuates background-person keypoints occluded behind foreground people, resolves 3D inter-person collisions via differentiable 16-sphere body repulsion, and exports per-person BVH/AMASS/NPZ files in ONE shared world frame (`< 0.001 mm` relative BVH separation fidelity) plus single-pass Z-buffered multi-color MP4 renders.
+- **100% local, zero SMPL-X/MANO registration, zero AGPL dependencies by default:** Default detector (`torchvision` Faster R-CNN v2) and tracker (`scipy` Kalman ByteTrack) are BSD-3-Clause; no 20 s hosted upload limits; exports drop-in ExMR `results.npz` / `results.pt`, 55-joint BVH (`< 0.5 mm` FK error, Blender-ready), AMASS `.npz`, resumable batch CLI (verified across 16 consecutive videos in one process), Docker image, and a FastAPI async job server with SQLite persistence and HMAC-SHA256 webhooks.
 
 ### Known Drawbacks & Limitations
 
 - **Slightly higher ankle MPJPE (+2–6 mm vs raw SAM 3D Body) on COCO/Vicon marker benchmarks:** On AIST++, `mhr-mocap` v1.2 ankle MPJPE improved to `88.2 mm (knownK) / 92.0 mm (autoK)` vs `86.1 mm` raw (`82.0 mm` smoothed); on ASPset-510 combined, `88.2–89.5 mm` vs `81.8 mm` raw. This stems from remaining convention differences between Sapiens2's 2D ankle/foot keypoints and optical mocap markers.
 - **Per-clip edge cases vs GT-calibrated baselines & `autoK` focal-length underestimation:** On individual low-travel clips (e.g., AIST++ `gLO` Lock `W-MPJPE₁₀₀`: `64.5 / 70.9 mm` vs `SAM3DB_Smooth` `58.8 mm` given GT `K+R`), a baseline given exact GT camera matrices can edge out `mhr-mocap`. Zero-shot MoGe-2 `autoK` also underestimates focal length by ~10–25% on some studio/telephoto lenses (e.g., `25.7–31.4 mm` GT vs `20.7–27.6 mm` auto on AIST++), costing `+2–4 mm` on AIST++ and `+16 mm` on distant ASPset-510 `W-MPJPE₁₀₀` vs passing `--f-mm` (while still dramatically outperforming a fixed 43 mm default).
-- **Offline GPU pipeline — not real-time streaming:** Requires an NVIDIA CUDA GPU (`>= 12 GB VRAM` recommended). On an RTX 5090, a cold uncached 60-frame `accurate` run takes `~39–48 s` (after v1.2's 69× `shoe_flow` speedup and 53× warm `MHRBodyModel` buffer cache); 3-stage optimization alone takes `~10–22 s` for 100–470 frame clips.
-- **Single-person capture only:** YOLO11 + ByteTrack selects and reconstructs one primary subject per video; simultaneous multi-person capture is not supported.
+- **Offline GPU pipeline — not real-time streaming:** Requires an NVIDIA CUDA GPU (`>= 12 GB VRAM` recommended). On an RTX 5090, a cold uncached 60-frame single-person `accurate` run takes `~39–48 s`; multi-person perception runtime scales roughly linearly with the number of active person-frames (models load once and skip inactive frames).
+- **Multi-person close contact & hard scene cuts:** Multi-person capture assumes a continuous camera shot (not edited compilation reels with hard scene cuts). Differentiable 16-sphere inter-person collision avoidance prevents torso/limb penetration during monocular depth ambiguities, but fine-grained physical hand-holding / grappling mesh contact is not modeled.
 - **Flat-floor assumption & moving-camera translation drift on long dollies/aerials:** Floor calibration assumes a single locally planar ground surface (not stairs or uneven terrain). In moving-camera mode (without `-s`), gravity-anchored VO removes rotation/horizon drift (`4.10° → 0.34°`), and v1.2 compensates grounded-inferred dolly velocity across airborne hops (`W-MPJPE₁₀₀` `94.1 → 81.0 mm`, `1.835 vs 1.856 m` travel), but sustained camera dollies with zero grounded footsteps still lack metric scene SLAM.
 - **Kinematic SMPL-X mapping (not native SMPL-X mesh fitting):** Optimization runs directly on Meta MHR; exported `smplx_*` / BVH / AMASS files map MHR joint rotations onto the 55-joint skeleton with zeroed SMPL-X `betas` (native MHR shape/pose parameters are saved separately under `mhr_*`).
 - **Occluded hands & hand-to-hand contact:** When a hand is fully occluded behind the body or heavily motion-blurred, finger pose falls back to validity-interpolated temporal priors rather than visual observation; explicit physical hand-to-hand interpenetration (e.g., tightly clasped fingers) is not yet penalized.
-- **Gated & mixed-license upstream weights:** `mhr-mocap` code is Apache-2.0 and vendored MoGe-2 is MIT, but required checkpoints come from gated Meta HuggingFace repos (`SAM` / `Sapiens` licenses) and Ultralytics `YOLO11` is **AGPL-3.0**. Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
+- **Gated & mixed-license upstream weights:** `mhr-mocap` code is Apache-2.0, default detector/tracker (`torchvision`/`scipy`) is BSD-3-Clause, and vendored MoGe-2 is MIT (zero AGPL dependencies by default), but required body/pose checkpoints still come from gated Meta HuggingFace repos (`SAM` / `Sapiens` licenses). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
 
 ---
 
@@ -141,15 +142,15 @@ Evaluated across all **42 hand keypoints** (2 wrists + 40 finger joints) using 1
 
 ```mermaid
 flowchart LR
-    V["Input Video<br/>(ffmpeg / ffprobe)"] --> T["YOLO11 + ByteTrack<br/>Primary Person Track"]
-    V --> S["MoGe-2 Scene Calib<br/>Auto-FOV + Masked Floor Normal"]
+    V["Input Video<br/>(ffmpeg / ffprobe)"] --> T["Faster R-CNN v2 (BSD)<br/>+ Pure-Python ByteTrack<br/>(1..N Person Tracks)"]
+    V --> S["MoGe-2 Scene Calib<br/>Auto-FOV + Multi-Masked Floor"]
     V --> C["pycolmap Masked VO<br/>+ Gravity Anchoring"]
     T --> K["Sapiens2-1B<br/>70-kp Whole-Body + Flip-TTA"]
     T --> M["SAM 3D Body (DINOv3)<br/>Per-Frame MHR + Hands"]
-    S & C & K & M --> G["Bayesian Floor Calibration<br/>+ 3-State Contact Classifier<br/>(air / planted / sliding)"]
-    G --> O["3-Stage Differentiable<br/>MHR PyTorch Optimizer<br/>(Body · Floor/Flight · Stage-C Hands)"]
-    O --> W["World Grounding<br/>& Slide/Flight Integration"]
-    W --> E["Exporters<br/>BVH · AMASS · results.npz/.pt · MP4"]
+    S & C & K & M --> G["Shared Floor Calibration<br/>+ 3-State Contact Classifier<br/>(air / planted / sliding)"]
+    G --> O["Differentiable MHR Optimizer<br/>(Body · Shared Floor ·<br/>3D Collision · Stage-C Hands)"]
+    O --> W["Shared World Grounding<br/>& Slide/Flight Integration"]
+    W --> E["Exporters<br/>BVH · AMASS · scene.json<br/>results.npz · Z-Buf MP4"]
 ```
 
 ---
@@ -207,6 +208,12 @@ export SAM_3D_BODY_ROOT=/path/to/sam-3d-body   # optional if installed in site-p
 # Static camera dance/sports clip (accurate mode, 30 fps export)
 mhr-mocap run clip.mp4 -o outputs/clip -s --export-fps 30 --no-render
 
+# Multi-person dance/group clip (all detected people in ONE shared world frame)
+mhr-mocap run duet.mp4 -o outputs/duet -s --multi-person
+
+# Multi-person capped to top 3 foreground subjects
+mhr-mocap run group.mp4 -o outputs/group -s --max-people 3 --export-fps 30
+
 # Moving / handheld camera with time trim
 mhr-mocap run handheld.mp4 -o outputs/handheld --start 0:05 --end 0:18 --mode balanced
 
@@ -215,9 +222,11 @@ mhr-mocap run studio.mp4 -o outputs/studio -s --f-mm 35.0
 ```
 
 Modes:
-- `accurate` *(default)*: `yolo11x`, Sapiens2 `1024x768`, flip-TTA, full hand decoder, `110 + 130` optimizer iterations.
-- `balanced`: `yolo11m`, Sapiens2 `1024x768`, no flip-TTA, full hand decoder, `95 + 110` optimizer iterations.
-- `fast`: `yolo11m`, Sapiens2 `576x432`, body-only SAM 3D Body, `70 + 80` optimizer iterations.
+- `accurate` *(default)*: `fasterrcnn_v2` (BSD-3-Clause), Sapiens2 `1024x768`, flip-TTA, full hand decoder, `110 + 130 + 80` optimizer iterations.
+- `balanced`: `fasterrcnn_v2`, Sapiens2 `1024x768`, no flip-TTA, full hand decoder, `95 + 110 + 65` optimizer iterations.
+- `fast`: `fasterrcnn_v2_fast`, Sapiens2 `576x432`, body-only SAM 3D Body, `70 + 80 + 45` optimizer iterations.
+
+Optional detectors via `--detector`: `fasterrcnn_v2` *(default)*, `fasterrcnn_v2_fast`, `fcos`, `rtdetrv2_r50`/`rtdetrv2_r101` *(Apache-2.0, requires `.[rtdetr]`)*, or legacy `yolo11x`/`yolo11m` *(AGPL-3.0, requires `.[yolo-legacy]`)*.
 
 ### Batch Processing (`mhr-mocap batch`)
 
@@ -296,15 +305,23 @@ curl http://localhost:8080/ready
 
 ## Output Artifacts
 
-Each processed clip writes:
+### Single-Person Mode *(default)*
+Each processed clip writes directly to `<output_dir>/`:
 - `<stem>.bvh` — 55-joint Y-up centimeter BVH (verified `< 0.5 mm` FK accuracy; Blender-ready)
 - `<stem>_amass.npz` — AMASS-compatible motion (`poses (T, 165)`, `trans (T, 3)`, `betas (16,)`, `mocap_frame_rate`)
 - `results.npz` & `results.pt` — Full ExMR-compatible arrays (`smplx_global_*`, `smplx_incam_*`, `joints_global (T, 76, 3)`, `K_fullimg`, `R_c2w`, `t_c2w`, `foot_contact`, `foot_state`, `is_flight`, `mhr_*`)
 - `run.json` — Atomic run metadata, resolved options, timings, and quality diagnostics
 - `<stem>_incam.mp4`, `<stem>_global.mp4`, `<stem>_incam_global.mp4` — Optional mesh overlays & world views (when `nvdiffrast` is installed and `--no-render` is not set)
 
+### Multi-Person Mode (`--multi-person` or `--max-people != 1`)
+Writes shared scene outputs at `<output_dir>/` plus ExMR-compatible per-person subfolders in **ONE shared Y-up world frame**:
+- `scene.json` — Scene manifest (`num_people`, shared floor plane, collision refinement diagnostics, per-person spans, file paths, and metrics)
+- `results_multi.npz` — Stacked `(N, T, ...)` scene arrays (`valid_masks`, `joints_global`, `joints_incam`, `joints_2d`, `foot_contact`, `foot_state`, shared `R_c2w` / `t_c2w`, `K_fullimg`)
+- `<stem>_incam.mp4`, `<stem>_global.mp4`, `<stem>_incam_global.mp4` — Single-pass Z-buffered multi-color overlay & shared world view
+- `person_00/`, `person_01/`, ... — Per-person `results.npz`, `results.pt`, `<stem>_pXX.bvh`, `<stem>_pXX_amass.npz` (each includes `valid_mask (T,)` & `track_id`, directly importable together into Blender on the exact same `Y=0` floor)
+
 ---
 
 ## Licensing
 
-`mhr-mocap`'s original code is licensed under **Apache-2.0** ([LICENSE](LICENSE)). Downstream model weights and third-party libraries carry their own upstream licenses (including **YOLO11 AGPL-3.0**, **SAM 3D Body SAM License**, **Sapiens2**, **MHR Apache-2.0**, and vendored **MoGe-2 MIT**). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
+`mhr-mocap`'s original code is licensed under **Apache-2.0** ([LICENSE](LICENSE)), the default person detector (`torchvision` Faster R-CNN v2) and tracker (`scipy` ByteTrack) are **BSD-3-Clause**, and vendored **MoGe-2** is **MIT** — **zero AGPL dependencies are installed or used by default**. Downstream body/pose checkpoints carry their own upstream licenses (**SAM 3D Body SAM License**, **Sapiens2**, **MHR Apache-2.0**). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.

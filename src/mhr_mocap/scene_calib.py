@@ -42,14 +42,51 @@ class SceneCalibration:
     kf_confs: np.ndarray  # (K,) float32 per-keyframe confidences
 
 
+def _boxes_for_frame(
+    boxes: np.ndarray | list[np.ndarray] | None,
+    fi: int,
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Extract all finite active [x1, y1, x2, y2] boxes at frame `fi` (supports single or multi-person)."""
+    if boxes is None:
+        return []
+    if isinstance(boxes, np.ndarray):
+        if boxes.ndim == 1 and len(boxes) == 4:
+            return [boxes] if np.isfinite(boxes).all() else []
+        if boxes.ndim == 2:
+            if fi < len(boxes) and np.isfinite(boxes[fi]).all():
+                if valid_masks is None or bool(np.asarray(valid_masks)[fi]):
+                    return [boxes[fi]]
+            return []
+        if boxes.ndim == 3:
+            out = []
+            for p in range(len(boxes)):
+                if fi < boxes.shape[1] and np.isfinite(boxes[p, fi]).all():
+                    if valid_masks is None or bool(valid_masks[p][fi]):
+                        out.append(boxes[p, fi])
+            return out
+        return []
+    out = []
+    for p, b_seq in enumerate(boxes):
+        if b_seq is None or fi >= len(b_seq):
+            continue
+        if valid_masks is not None and not bool(valid_masks[p][fi]):
+            continue
+        b = np.asarray(b_seq[fi], dtype=np.float32)
+        if b.shape == (4,) and np.isfinite(b).all():
+            out.append(b)
+    return out
+
+
 def _extract_floor_normal(
     nrm: np.ndarray,
     mask: np.ndarray,
-    box: np.ndarray | None,
+    box: np.ndarray | list[np.ndarray] | None,
     pts: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, float]:
     """Extract background floor surface normal (pointing world UP, y < 0 in OpenCV cam coords).
 
+    Accepts a single `(4,)` box or a list/`(K, 4)` array of boxes to mask out ALL people in frame.
     When MoGe-2's 3D point cloud `pts` is provided, fits a deterministic vectorized RANSAC + SVD
     3D floor plane and fuses it with the surface-normal median using pure geometric weights driven
     by the 3D floor depth baseline (`span_z`) and normal-map angular dispersion (`ang_mad`):
@@ -60,14 +97,21 @@ def _extract_floor_normal(
     """
     H, W = mask.shape
     m = mask.copy()
-    if box is not None and np.isfinite(box).all():
-        x1, y1, x2, y2 = box
-        pad_x = 0.10 * (x2 - x1)
-        pad_y = 0.06 * (y2 - y1)
-        m[
-            max(0, int(y1 - pad_y)) : min(H, int(y2 + pad_y)),
-            max(0, int(x1 - pad_x)) : min(W, int(x2 + pad_x)),
-        ] = False
+    if box is not None:
+        if isinstance(box, np.ndarray) and box.ndim == 1:
+            box_list = [box]
+        else:
+            box_list = list(box)
+        for b in box_list:
+            b_arr = np.asarray(b, dtype=np.float32)
+            if b_arr.shape == (4,) and np.isfinite(b_arr).all():
+                x1, y1, x2, y2 = b_arr
+                pad_x = 0.10 * (x2 - x1)
+                pad_y = 0.06 * (y2 - y1)
+                m[
+                    max(0, int(y1 - pad_y)) : min(H, int(y2 + pad_y)),
+                    max(0, int(x1 - pad_x)) : min(W, int(x2 + pad_x)),
+                ] = False
 
     # 1. Surface-normal median over lower-image upward-facing floor pixels
     y0 = int(0.55 * H)
@@ -190,11 +234,12 @@ def _fit_floor_plane_3d(
 
 def estimate_scene_calibration(
     frame_dir: Path | str,
-    boxes: np.ndarray,
+    boxes: np.ndarray | list[np.ndarray] | None,
     fps: float,
     static_cam: bool = True,
     device: str = "cuda",
     model_id: str = "microsoft/moge-2-vitl-normal",
+    valid_masks: list[np.ndarray] | np.ndarray | None = None,
 ) -> SceneCalibration:
     """Run MoGe-2 on sparse keyframes to calibrate focal length and person-masked floor normal."""
     paths = frame_paths(frame_dir)
@@ -256,7 +301,7 @@ def estimate_scene_calibration(
                 pts = out["points"].detach().cpu().numpy() if out.get("points") is not None else None
                 msk = out["mask"].detach().cpu().numpy()
                 if nrm is not None:
-                    box_fi = boxes[int(fi)] if boxes is not None and int(fi) < len(boxes) else None
+                    box_fi = _boxes_for_frame(boxes, int(fi), valid_masks=valid_masks)
                     u, c = _extract_floor_normal(nrm, msk, box_fi, pts=pts)
                 else:
                     u, c = None, 0.0

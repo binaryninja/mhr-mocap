@@ -142,21 +142,30 @@ class BatchedSAM3DBody:
         boxes: np.ndarray,
         K_fullimg: np.ndarray,
         hand_boxes_2d: np.ndarray | None = None,
+        valid_mask: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
-        """Run batched SAM 3D Body across all frames.
+        """Run batched SAM 3D Body across active frames (skipping absent frames if `valid_mask` is sparse).
 
         Args:
             frame_dir: directory of %06d.jpg frames
             boxes: (T, 4) person bounding boxes [x1, y1, x2, y2]
             K_fullimg: (T, 3, 3) camera intrinsics
             hand_boxes_2d: optional (T, 2, 4) [left, right] hand boxes from Sapiens2-1B
+            valid_mask: optional (T,) bool mask of active frames
         Returns:
             dict of numpy arrays: global_rot (T,3), body_pose (T,130), hand (T,108),
             scale (T,28), shape (T,45), pred_cam_t (T,3), pred_keypoints_3d (T,70,3),
-            pred_keypoints_2d (T,70,2), hand_valid (T,2)
+            pred_keypoints_2d (T,70,2), hand_valid (T,2), wrist_valid (T,2)
         """
         paths = frame_paths(frame_dir)
         T = len(boxes)
+        if valid_mask is None:
+            active_idxs = np.arange(T, dtype=np.int64)
+            v_mask = np.ones(T, dtype=bool)
+        else:
+            v_mask = np.asarray(valid_mask, dtype=bool)
+            active_idxs = np.flatnonzero(v_mask)
+        N_act = len(active_idxs)
         keys = (
             "global_rot",
             "body_pose",
@@ -181,16 +190,18 @@ class BatchedSAM3DBody:
         scale_l_std = hp.scale_comps[9, 9].item()
 
         desc = f"SAM 3D Body ({'body+hands' if self.use_hand_decoder else 'body'})"
-        with tqdm(total=T, desc=desc, unit="frame") as pbar:
-            for s in range(0, T, self.batch_size):
-                e = min(T, s + self.batch_size)
-                B = e - s
-                imgs = [cv2.cvtColor(cv2.imread(str(paths[i])), cv2.COLOR_BGR2RGB) for i in range(s, e)]
+        with tqdm(total=N_act, desc=desc, unit="frame") as pbar:
+            for s in range(0, N_act, self.batch_size):
+                e = min(N_act, s + self.batch_size)
+                batch_fidxs = active_idxs[s:e]
+                B = len(batch_fidxs)
+                imgs = [cv2.cvtColor(cv2.imread(str(paths[int(fi)])), cv2.COLOR_BGR2RGB) for fi in batch_fidxs]
                 H, W = imgs[0].shape[:2]
-                K_b = torch.from_numpy(K_fullimg[s:e]).float()
+                K_b = torch.from_numpy(K_fullimg[batch_fidxs]).float()
 
                 body_items = []
-                for bi, idx in enumerate(range(s, e)):
+                for bi, fi in enumerate(batch_fidxs):
+                    idx = int(fi)
                     it = self._prepare_batch(imgs[bi], self.tf_body, boxes[idx : idx + 1], cam_int=K_b[bi : bi + 1])
                     del it["img_ori"]
                     body_items.append(it)
@@ -209,8 +220,9 @@ class BatchedSAM3DBody:
                     lbox = sam_lbox.copy()
                     rbox = sam_rbox.copy()
                     if hand_boxes_2d is not None:
-                        for bi in range(B):
-                            for box_arr, s2_b in ((lbox, hand_boxes_2d[s + bi, 0]), (rbox, hand_boxes_2d[s + bi, 1])):
+                        for bi, fi in enumerate(batch_fidxs):
+                            f_i = int(fi)
+                            for box_arr, s2_b in ((lbox, hand_boxes_2d[f_i, 0]), (rbox, hand_boxes_2d[f_i, 1])):
                                 s2_w = float(s2_b[2] - s2_b[0])
                                 if s2_w <= 20.0:
                                     continue
@@ -341,7 +353,32 @@ class BatchedSAM3DBody:
                 wrist_valid_list.append(wvalid)
                 pbar.update(B)
 
-        out = {k: np.concatenate(v, axis=0) for k, v in accum.items()}
-        out["hand_valid"] = np.concatenate(hand_valid_list, axis=0)
-        out["wrist_valid"] = np.concatenate(wrist_valid_list, axis=0)
+        if N_act == T:
+            out = {k: np.concatenate(v, axis=0) for k, v in accum.items()}
+            out["hand_valid"] = np.concatenate(hand_valid_list, axis=0)
+            out["wrist_valid"] = np.concatenate(wrist_valid_list, axis=0)
+            return out
+
+        # Scatter active-frame predictions into full (T, ...) arrays and linearly bridge inactive frames
+        out: dict[str, np.ndarray] = {}
+        t_all = np.arange(T, dtype=np.float64)
+        t_ok = active_idxs.astype(np.float64)
+        for k in keys:
+            act_arr = np.concatenate(accum[k], axis=0)
+            full = np.zeros((T,) + act_arr.shape[1:], dtype=np.float32)
+            full[active_idxs] = act_arr
+            if N_act > 0 and N_act < T:
+                flat = full.reshape(T, -1)
+                act_flat = act_arr.reshape(N_act, -1)
+                for c in range(flat.shape[1]):
+                    flat[:, c] = np.interp(t_all, t_ok, act_flat[:, c])
+                full = flat.reshape(full.shape)
+            out[k] = full
+        hv = np.zeros((T, 2), dtype=bool)
+        wv = np.zeros((T, 2), dtype=bool)
+        if N_act > 0:
+            hv[active_idxs] = np.concatenate(hand_valid_list, axis=0)
+            wv[active_idxs] = np.concatenate(wrist_valid_list, axis=0)
+        out["hand_valid"] = hv
+        out["wrist_valid"] = wv
         return out

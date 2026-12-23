@@ -267,3 +267,55 @@ def test_job_cancellation_and_sqlite_crash_recovery(tmp_path: Path):
     assert failed_rec is not None and failed_rec["status"] == "failed"
     assert "restart" in (failed_rec["error"] or "").lower()
     reopened.close()
+
+
+def test_server_multi_person_options_and_nested_artifact_streaming(tmp_path: Path):
+    """Verify multi-person options schema, person_XX/ artifact discovery/streaming, and traversal guards."""
+    seen_opts: list[dict[str, Any]] = []
+
+    def fake_multi_runner(video_path: Path, out_dir: Path, options=None, assets=None, progress_cb=None):
+        seen_opts.append({"multi_person": options.multi_person, "max_people": options.max_people})
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "scene.json").write_text(json.dumps({"num_people": 2}), encoding="utf-8")
+        (out_dir / "results_multi.npz").write_bytes(b"MULTI_NPZ")
+        (out_dir / "run.json").write_text(json.dumps({"frames": 30, "diagnostics": {"num_people": 2}}), encoding="utf-8")
+        p0 = out_dir / "person_00"
+        p0.mkdir()
+        (p0 / "results.npz").write_bytes(b"P0_NPZ")
+        (p0 / f"{video_path.stem}_p00.bvh").write_text("HIERARCHY\n", encoding="utf-8")
+        # Non-person subfolder should never be exposed
+        secret = out_dir / "cache"
+        secret.mkdir()
+        (secret / "tracks.json").write_text("{}", encoding="utf-8")
+
+    app = create_app(
+        work_dir=tmp_path / "mp_jobs",
+        assets=Assets(root=tmp_path / "ckpts", sam3db_repo=tmp_path / "no_repo"),
+        runner=fake_multi_runner,
+        allow_local_paths=True,
+    )
+    vid = tmp_path / "duet.mp4"
+    vid.write_bytes(b"MP4")
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/jobs",
+            json={"video_path": str(vid), "options": {"multi_person": True, "max_people": 3}},
+        )
+        assert r.status_code == 202
+        job_id = r.json()["job_id"]
+        done = _wait_terminal(client, job_id)
+        assert done["status"] == "completed"
+        assert seen_opts == [{"multi_person": True, "max_people": 3}]
+        assert "scene.json" in done["artifacts"]
+        assert "results_multi.npz" in done["artifacts"]
+        assert "person_00/results.npz" in done["artifacts"]
+        assert "person_00/duet_p00.bvh" in done["artifacts"]
+        assert "cache/tracks.json" not in done["artifacts"]
+
+        # Stream nested person_00 artifact cleanly
+        a0 = client.get(done["artifact_urls"]["person_00/results.npz"])
+        assert a0.status_code == 200 and a0.content == b"P0_NPZ"
+        # Reject non-person subfolder and nested path traversal
+        assert client.get(f"/v1/jobs/{job_id}/artifacts/cache/tracks.json").status_code == 400
+        assert client.get(f"/v1/jobs/{job_id}/artifacts/person_00/..%2F..%2Fjobs.db").status_code in (400, 404)
+

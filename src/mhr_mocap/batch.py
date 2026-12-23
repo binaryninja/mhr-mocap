@@ -43,12 +43,12 @@ def discover_videos(source: Path | str, pattern: str = "*") -> list[Path]:
     return vids
 
 
-def _is_clip_complete(out_dir: Path, stem: str) -> bool:
-    return (
-        (out_dir / "run.json").is_file()
-        and (out_dir / "results.npz").is_file()
-        and (out_dir / f"{stem}.bvh").is_file()
-    )
+def _is_clip_complete(out_dir: Path, stem: str, multi_person: bool = False) -> bool:
+    if not (out_dir / "run.json").is_file():
+        return False
+    if multi_person or (out_dir / "scene.json").is_file():
+        return (out_dir / "scene.json").is_file() and (out_dir / "results_multi.npz").is_file()
+    return (out_dir / "results.npz").is_file() and (out_dir / f"{stem}.bvh").is_file()
 
 
 def run_batch(
@@ -83,7 +83,7 @@ def run_batch(
         seen_stems[stem] = count + 1
         clip_dir = out_root / (stem if count == 0 else f"{stem}_{count}")
 
-        if resume and _is_clip_complete(clip_dir, stem):
+        if resume and _is_clip_complete(clip_dir, stem, multi_person=options.is_multi_person):
             log.info("[%d/%d] Skipping completed clip: %s", idx, len(vid_list), vid.name)
             diag = json.loads((clip_dir / "run.json").read_text(encoding="utf-8")).get("diagnostics", {})
             records.append(

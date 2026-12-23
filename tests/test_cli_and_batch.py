@@ -23,21 +23,27 @@ def test_cli_subcommands_and_time_parsing():
 
     p = build_parser()
     a_run = p.parse_args(
-        ["run", "clip.mp4", "-o", "out", "--mode", "balanced", "-s", "--no-render", "--start", "0:05", "--end", "0:12"]
+        [
+            "run", "clip.mp4", "-o", "out", "--mode", "balanced", "-s", "--no-render",
+            "--start", "0:05", "--end", "0:12", "--multi-person", "--max-people", "3",
+            "--detector", "fasterrcnn_v2", "--no-interperson-collision",
+        ]
     )
     assert a_run.command == "run"
     assert a_run.static_cam is True
     assert a_run.no_render is True
     assert a_run.start == 5.0 and a_run.end == 12.0
+    assert a_run.multi_person is True and a_run.max_people == 3
+    assert a_run.detector == "fasterrcnn_v2" and a_run.no_interperson_collision is True
 
     a_batch = p.parse_args(["--json-logs", "batch", "videos/", "-o", "batch_out", "--glob", "*.mp4", "--no-resume"])
     assert a_batch.command == "batch"
     assert a_batch.json_logs is True
     assert a_batch.no_resume is True
 
-    a_dl = p.parse_args(["download", "--models", "yolo11x", "sapiens2", "--verify"])
+    a_dl = p.parse_args(["download", "--models", "detector", "sapiens2", "--verify"])
     assert a_dl.command == "download"
-    assert a_dl.models == ["yolo11x", "sapiens2"]
+    assert a_dl.models == ["detector", "sapiens2"]
     assert a_dl.verify is True
 
     a_doc = p.parse_args(["doctor", "--json"])
@@ -154,3 +160,28 @@ def test_batch_discovery_idempotent_resume_and_error_isolation(tmp_path: Path, m
     # Fail-fast mode raises immediately on failure
     with pytest.raises(RuntimeError, match="corrupt video stream"):
         run_batch([v_bad], out_root / "ff", resume=False, continue_on_error=False)
+
+
+def test_batch_resume_multi_person_layout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Verify batch idempotent resume recognizes multi-person scene.json + results_multi.npz layout."""
+    from mhr_mocap.pipeline import Options
+
+    vid = tmp_path / "duet.mp4"
+    vid.write_bytes(b"MP4")
+    calls: list[str] = []
+
+    def fake_run_multi(video_path: Path, out_dir: Path, options=None, assets=None, progress_cb=None):
+        calls.append(video_path.name)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / "scene.json").write_text(json.dumps({"num_people": 2}), encoding="utf-8")
+        (out_dir / "results_multi.npz").write_bytes(b"NPZ")
+        (out_dir / "run.json").write_text(json.dumps({"frames": 30, "num_people": 2, "diagnostics": {}}), encoding="utf-8")
+
+    monkeypatch.setattr("mhr_mocap.batch.run_video", fake_run_multi)
+    out_root = tmp_path / "mp_out"
+    opts = Options(multi_person=True)
+    r1 = run_batch([vid], out_root, options=opts, resume=True)
+    assert r1["succeeded"] == 1 and calls == ["duet.mp4"]
+    calls.clear()
+    r2 = run_batch([vid], out_root, options=opts, resume=True)
+    assert r2["skipped"] == 1 and calls == []

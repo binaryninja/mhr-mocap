@@ -231,3 +231,195 @@ def compute_world_transform(
     # Convert pelvis world trajectory back to per-frame t_c2w[t] = pel_world[t] - pel_rot[t]
     t_c2w = (pel_world - pel_rot).astype(np.float32)
     return WorldTransform(R_c2w=R_c2w, t_c2w=t_c2w)
+
+
+def compute_shared_world_transform(
+    jcoords_cam_list: list[np.ndarray],
+    verts_cam_list: list[np.ndarray],
+    valid_masks: list[np.ndarray],
+    left_sole_idx: np.ndarray,
+    right_sole_idx: np.ndarray,
+    shared_floor_cal: FloorCalibration,
+    contacts_list: list[ContactAnalysis],
+    static_cam: bool = True,
+    R_w2c: np.ndarray | None = None,
+    snap_to_ground: bool = False,
+    fps: float = 30.0,
+) -> WorldTransform:
+    """Compute ONE exact shared camera-to-world transform `(R_c2w, t_c2w)` across ALL people in a scene.
+
+    Guarantees:
+    - All people share the exact same Y-up world origin, orientation, and `Y = 0` floor plane.
+    - Relative 3D positions, separations, and interactions between people are preserved identically.
+    - Static camera: single rigid `(R0, t_off)` anchored to primary person 0's first valid frame & shared floor.
+    - Moving camera: pools planted & sliding foot constraints across ALL active grounded people to estimate
+      the single physical camera trajectory `(R_c2w[t], t_c2w[t])` robustly even when one person jumps!
+    """
+    N = len(jcoords_cam_list)
+    if N == 0:
+        raise ValueError("compute_shared_world_transform requires at least one person")
+    if N == 1 and bool(np.asarray(valid_masks[0], dtype=bool).all()):
+        return compute_world_transform(
+            jcoords_cam=jcoords_cam_list[0],
+            verts_cam=verts_cam_list[0],
+            left_sole_idx=left_sole_idx,
+            right_sole_idx=right_sole_idx,
+            floor_cal=shared_floor_cal,
+            contacts=contacts_list[0],
+            static_cam=static_cam,
+            R_w2c=R_w2c,
+            snap_to_ground=snap_to_ground,
+            fps=fps,
+        )
+
+    T = len(jcoords_cam_list[0])
+    vms = [np.asarray(v, dtype=bool) for v in valid_masks]
+    v0_idxs = np.flatnonzero(vms[0])
+    t_ref = int(v0_idxs[0]) if len(v0_idxs) > 0 else 0
+
+    # Align world +Y to shared_floor_cal.up_cam (frame-0 camera coords) and +Z to person 0's facing at t_ref
+    if R_w2c is not None and t_ref > 0:
+        jc_ref_cam0 = (R_w2c[t_ref].T @ jcoords_cam_list[0][t_ref].T).T
+    else:
+        jc_ref_cam0 = jcoords_cam_list[0][t_ref]
+    R0 = _build_initial_c2w(shared_floor_cal.up_cam, jc_ref_cam0)  # (3, 3)
+
+    all_sole = np.concatenate([left_sole_idx, right_sole_idx])
+
+    if static_cam or R_w2c is None:
+        R_c2w = np.repeat(R0[None], T, axis=0)
+        p0_rot = R0 @ jcoords_cam_list[0][t_ref, 1]
+        # Pool lowest sole vertices across all people's valid frames so nobody sinks below y = 0
+        min_soles: list[np.ndarray] = []
+        for i in range(N):
+            if vms[i].any():
+                sy = np.einsum("j,tvj->tv", R0[1], verts_cam_list[i][vms[i]][:, all_sole])
+                min_soles.append(sy.min(axis=1))
+        if min_soles:
+            sole_p1 = float(np.percentile(np.concatenate(min_soles), 1))
+            y_ground = float(min(shared_floor_cal.floor_d, sole_p1))
+        else:
+            y_ground = float(shared_floor_cal.floor_d)
+        t_off = np.array([-p0_rot[0], -y_ground, -p0_rot[2]], dtype=np.float32)
+        t_c2w = np.repeat(t_off[None], T, axis=0)
+
+        if snap_to_ground and T >= 3:
+            low_y = np.full(T, np.nan, dtype=np.float64)
+            for t in range(T):
+                ys = []
+                for i in range(N):
+                    if vms[i][t] and contacts_list[i].foot_contact[t].any():
+                        sv_y = np.einsum("j,vj->v", R0[1], verts_cam_list[i][t, all_sole]) + float(t_off[1])
+                        ys.append(float(sv_y.min()))
+                if ys:
+                    low_y[t] = float(np.median(ys))
+            ok = np.isfinite(low_y)
+            if ok.any():
+                idx = np.arange(T)
+                drift_y = np.interp(idx, idx[ok], low_y[ok])
+                drift_y = gaussian_filter1d(drift_y, sigma=max(2.0, T / 40.0), mode="nearest")
+                t_c2w[:, 1] -= drift_y.astype(np.float32)
+        return WorldTransform(R_c2w=R_c2w, t_c2w=t_c2w)
+
+    # Moving camera: R_c2w[t] = R0 @ R_w2c[t]^T
+    R_c2w = np.einsum("ij,tkj->tik", R0, R_w2c).astype(np.float32)
+
+    # Precompute rotated sole centers & 5th-pct sole heights for every person in world orientation
+    sole_rot = np.zeros((N, T, 2, 3), dtype=np.float64)
+    sole_min_y = np.zeros((N, T, 2), dtype=np.float64)
+    for i in range(N):
+        ls_r = np.einsum("tij,tvj->tvi", R_c2w, verts_cam_list[i][:, left_sole_idx])
+        rs_r = np.einsum("tij,tvj->tvi", R_c2w, verts_cam_list[i][:, right_sole_idx])
+        for s, sv in enumerate((ls_r, rs_r)):
+            hy = sv[..., 1]
+            k = min(12, sv.shape[1] - 1)
+            idx_low = np.argpartition(hy, k, axis=1)[:, :k]
+            sole_rot[i, :, s] = np.take_along_axis(sv, idx_low[..., None], axis=1).mean(axis=1)
+            sole_min_y[i, :, s] = np.percentile(hy, 5, axis=1)
+
+    # Estimate per-step camera world translation delta `dt_c2w[t]` (T-1, 3) by pooling ALL grounded feet!
+    dt_c2w = np.zeros((max(0, T - 1), 3), dtype=np.float64)
+    has_obs = np.zeros(max(0, T - 1), dtype=bool)
+    max_step_m = 3.5 / max(fps, 1.0)
+
+    for t in range(T - 1):
+        planted_obs: list[np.ndarray] = []
+        sliding_obs: list[np.ndarray] = []
+        for i in range(N):
+            if not (vms[i][t] and vms[i][t + 1]):
+                continue
+            ca = contacts_list[i]
+            planted_both = (ca.foot_state[t] == 1) & (ca.foot_state[t + 1] == 1)
+            for s in np.flatnonzero(planted_both):
+                dt_cand = -(sole_rot[i, t + 1, s] - sole_rot[i, t, s])
+                if np.hypot(dt_cand[0], dt_cand[2]) < max_step_m:
+                    planted_obs.append(dt_cand)
+            if not planted_obs and len(ca.floor_vel_mps) == T - 1 and fps > 0.0:
+                sliding_both = (ca.foot_state[t] == 2) & (ca.foot_state[t + 1] == 2)
+                for s in np.flatnonzero(sliding_both):
+                    part_vs = []
+                    for k in range(2):
+                        if ca.part_contact[t, s, k] and ca.shoe_flow_valid[t, s, k]:
+                            v_cam = ca.floor_vel_mps[t, s, k].astype(np.float64) / fps
+                            if np.isfinite(v_cam).all():
+                                v_w = R_c2w[t].astype(np.float64) @ v_cam
+                                if np.hypot(v_w[0], v_w[2]) < max_step_m:
+                                    part_vs.append(v_w)
+                    if part_vs:
+                        v_slide = np.mean(part_vs, axis=0)
+                        dt_cand = v_slide - (sole_rot[i, t + 1, s] - sole_rot[i, t, s])
+                        if np.hypot(dt_cand[0], dt_cand[2]) < max_step_m:
+                            sliding_obs.append(dt_cand)
+
+        if planted_obs:
+            dt_c2w[t] = np.median(planted_obs, axis=0)
+            has_obs[t] = True
+        elif sliding_obs:
+            dt_c2w[t] = np.median(sliding_obs, axis=0)
+            has_obs[t] = True
+
+    # Interpolate camera dolly velocity across frames where nobody is grounded
+    if T >= 3 and has_obs.any() and (~has_obs).any():
+        g_idx = np.flatnonzero(has_obs)
+        t_idx = np.arange(T - 1, dtype=np.float64)
+        for ax in (0, 2):
+            dt_interp = np.interp(t_idx, g_idx, dt_c2w[g_idx, ax])
+            if T >= 6:
+                dt_interp = gaussian_filter1d(dt_interp, sigma=max(2.0, 0.25 * fps), mode="nearest")
+            dt_c2w[~has_obs, ax] = dt_interp[~has_obs]
+
+    t_c2w = np.zeros((T, 3), dtype=np.float64)
+    if T > 1:
+        if T >= 5:
+            # Smooth camera velocity (not position) so constant-velocity camera dollies have ZERO endpoint lag!
+            dt_c2w[:, 0] = gaussian_filter1d(dt_c2w[:, 0], sigma=1.0, mode="nearest")
+            dt_c2w[:, 2] = gaussian_filter1d(dt_c2w[:, 2], sigma=1.0, mode="nearest")
+        t_c2w[1:, 0] = np.cumsum(dt_c2w[:, 0])
+        t_c2w[1:, 2] = np.cumsum(dt_c2w[:, 2])
+
+    # Anchor XZ origin to primary person 0's pelvis at t_ref
+    p0_ref = (R_c2w[t_ref].astype(np.float64) @ jcoords_cam_list[0][t_ref, 1].astype(np.float64)) + t_c2w[t_ref]
+    t_c2w[:, 0] -= p0_ref[0]
+    t_c2w[:, 2] -= p0_ref[2]
+
+    # Anchor vertical Y across all grounded people so grounded soles sit cleanly at y = 0
+    tgt_y = np.full(T, np.nan, dtype=np.float64)
+    for t in range(T):
+        ys = []
+        for i in range(N):
+            if vms[i][t] and contacts_list[i].foot_contact[t].any():
+                act = np.flatnonzero(contacts_list[i].foot_contact[t])
+                ys.append(-float(sole_min_y[i, t, act].min()))
+        if ys:
+            tgt_y[t] = float(np.median(ys))
+    ok_y = np.isfinite(tgt_y)
+    if ok_y.any():
+        idx = np.arange(T, dtype=np.float64)
+        y_all = np.interp(idx, idx[ok_y], tgt_y[ok_y])
+        if T >= 5:
+            y_all = gaussian_filter1d(y_all, sigma=1.5, mode="nearest")
+        t_c2w[:, 1] = y_all
+    else:
+        t_c2w[:, 1] = -float(shared_floor_cal.floor_d)
+
+    return WorldTransform(R_c2w=R_c2w, t_c2w=t_c2w.astype(np.float32))

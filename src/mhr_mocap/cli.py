@@ -58,7 +58,49 @@ def _add_pipeline_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--fps30", action="store_true", help="Resample input video to 30 fps")
     p.add_argument("--export-fps", "--export_fps", dest="export_fps", type=float, default=None)
     p.add_argument("--smoothing", choices=("global", "both", "none"), default="global")
-    p.add_argument("--detector", choices=("yolo11m", "yolo11x"), default=None)
+    p.add_argument(
+        "--detector",
+        choices=("fasterrcnn_v2", "fasterrcnn_v2_fast", "fcos", "rtdetrv2_r50", "rtdetrv2_r101", "yolo11m", "yolo11x"),
+        default=None,
+    )
+    p.add_argument(
+        "--multi-person",
+        "--multi_person",
+        dest="multi_person",
+        action="store_true",
+        help="Reconstruct all detected people in ONE shared world frame with 3D collision avoidance",
+    )
+    p.add_argument(
+        "--max-people",
+        "--max_people",
+        dest="max_people",
+        type=int,
+        default=1,
+        help="Max people to track (1=single-person default; 0=all detected people; N>=2=top N)",
+    )
+    p.add_argument(
+        "--min-track-frames",
+        "--min_track_frames",
+        dest="min_track_frames",
+        type=int,
+        default=10,
+        help="Minimum valid frames for secondary tracks in multi-person mode",
+    )
+    p.add_argument(
+        "--min-box-height-frac",
+        "--min_box_height_frac",
+        dest="min_box_height_frac",
+        type=float,
+        default=0.12,
+        help="Minimum median box height / frame height to filter tiny bystanders",
+    )
+    p.add_argument(
+        "--no-interperson-collision",
+        "--no_interperson_collision",
+        dest="no_interperson_collision",
+        action="store_true",
+        help="Disable joint 3D inter-person collision avoidance in multi-person mode",
+    )
     p.add_argument("--sapiens2-resolution", "--sapiens2_resolution", dest="sapiens2_resolution", choices=("448x336", "576x432", "1024x768"), default=None)
     p.add_argument("--no-flip-tta", "--no_flip_tta", dest="no_flip_tta", action="store_true")
     p.add_argument("--no-hands", "--no_hands", dest="no_hands", action="store_true")
@@ -90,6 +132,11 @@ def _options_from_args(args: argparse.Namespace):
         render=not args.no_render,
         keep_frames=args.keep_frames,
         device=args.device,
+        multi_person=args.multi_person,
+        max_people=args.max_people,
+        min_track_frames=args.min_track_frames,
+        min_box_height_frac=args.min_box_height_frac,
+        interperson_collision=not args.no_interperson_collision,
     )
 
 
@@ -126,7 +173,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--models",
         nargs="+",
         default=["all"],
-        choices=("all", "yolo11x", "yolo11m", "sapiens2", "sam3db", "moge2", "sam3db_repo"),
+        choices=("all", "detector", "fasterrcnn_v2", "sapiens2", "sam3db", "moge2", "sam3db_repo", "yolo11x", "yolo11m"),
         help="Model components to download (default: all)",
     )
     p_dl.add_argument("--checkpoint-dir", dest="checkpoint_dir", type=Path, default=None)

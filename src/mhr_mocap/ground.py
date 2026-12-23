@@ -58,6 +58,7 @@ def has_visible_feet(
     min_foot_kpts: int = 2,
     conf_thresh: float = 0.25,
     min_frame_frac: float = 0.15,
+    valid_mask: np.ndarray | None = None,
 ) -> bool:
     """Return True if feet (ankles/toes/heels, MHR-70 indices 13..20) are visible in the video.
 
@@ -66,7 +67,10 @@ def has_visible_feet(
     """
     if kp2d_mhr70 is None or len(kp2d_mhr70) == 0:
         return True
-    foot_vis = (kp2d_mhr70[:, 13:21, 2] > conf_thresh).sum(axis=1) >= min_foot_kpts
+    kp = kp2d_mhr70[np.asarray(valid_mask, dtype=bool)] if valid_mask is not None else kp2d_mhr70
+    if len(kp) == 0:
+        return False
+    foot_vis = (kp[:, 13:21, 2] > conf_thresh).sum(axis=1) >= min_foot_kpts
     return float(foot_vis.mean()) >= min_frame_frac
 
 
@@ -80,6 +84,7 @@ def calibrate_floor_and_gravity(
     scene_up_cam: np.ndarray | None = None,
     scene_up_conf: float = 0.0,
     feet_visible: bool = True,
+    valid_mask: np.ndarray | None = None,
 ) -> FloorCalibration:
     """Calibrate world-UP direction and floor offset in frame-0 OpenCV camera coordinates.
 
@@ -90,7 +95,23 @@ def calibrate_floor_and_gravity(
         R_w2c: optional (T, 3, 3) world-to-camera rotations (if camera moves; frame 0 = identity)
         visual_roll_rad: optional roll angle (radians) from background vertical lines
         visual_roll_conf: confidence [0, 1] of visual_roll_rad
+        valid_mask: optional (T,) bool mask restricting calibration to frames where person is present
     """
+    if valid_mask is not None:
+        vm = np.asarray(valid_mask, dtype=bool)
+        if vm.any() and not vm.all():
+            return calibrate_floor_and_gravity(
+                left_sole_verts[vm],
+                right_sole_verts[vm],
+                kps70_cam[vm],
+                R_w2c=R_w2c[vm] if R_w2c is not None else None,
+                visual_roll_rad=visual_roll_rad,
+                visual_roll_conf=visual_roll_conf,
+                scene_up_cam=scene_up_cam,
+                scene_up_conf=scene_up_conf,
+                feet_visible=feet_visible,
+                valid_mask=None,
+            )
     T = len(left_sole_verts)
     # Transform all frames into frame-0 camera orientation if camera moves
     if R_w2c is not None:
@@ -242,12 +263,100 @@ def calibrate_floor_and_gravity(
     )
 
 
+def calibrate_shared_floor_and_gravity(
+    left_sole_list: list[np.ndarray],
+    right_sole_list: list[np.ndarray],
+    kps70_list: list[np.ndarray],
+    valid_masks: list[np.ndarray] | None = None,
+    feet_visible_list: list[bool] | None = None,
+    R_w2c: np.ndarray | None = None,
+    visual_roll_rad: float | None = None,
+    visual_roll_conf: float = 0.0,
+    scene_up_cam: np.ndarray | None = None,
+    scene_up_conf: float = 0.0,
+) -> FloorCalibration:
+    """Calibrate ONE shared scene floor plane `(up_cam, floor_d)` by pooling soles across ALL people.
+
+    Pooling standing sole clouds across multiple people expands the spatial baseline `(X, Z)`,
+    tightening floor tilt accuracy and guaranteeing every person stands on the exact same floor!
+    """
+    N = len(left_sole_list)
+    if N == 0:
+        raise ValueError("calibrate_shared_floor_and_gravity requires at least one person")
+    if N == 1:
+        vm = valid_masks[0] if valid_masks is not None else None
+        fv = feet_visible_list[0] if feet_visible_list is not None else True
+        return calibrate_floor_and_gravity(
+            left_sole_list[0],
+            right_sole_list[0],
+            kps70_list[0],
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            feet_visible=fv,
+            valid_mask=vm,
+        )
+
+    lv_chunks: list[np.ndarray] = []
+    rv_chunks: list[np.ndarray] = []
+    kp_chunks: list[np.ndarray] = []
+    R_chunks: list[np.ndarray] = []
+
+    any_feet = False
+    for i in range(N):
+        fv = feet_visible_list[i] if feet_visible_list is not None else True
+        if not fv:
+            continue
+        vm = np.asarray(valid_masks[i], dtype=bool) if valid_masks is not None else np.ones(len(left_sole_list[i]), dtype=bool)
+        if not vm.any():
+            continue
+        any_feet = True
+        lv_chunks.append(left_sole_list[i][vm])
+        rv_chunks.append(right_sole_list[i][vm])
+        kp_chunks.append(kps70_list[i][vm])
+        if R_w2c is not None:
+            R_chunks.append(R_w2c[vm])
+
+    if not any_feet:
+        # All subjects have cropped feet -> calibrate using person 0 with feet_visible=False
+        vm0 = valid_masks[0] if valid_masks is not None else None
+        return calibrate_floor_and_gravity(
+            left_sole_list[0],
+            right_sole_list[0],
+            kps70_list[0],
+            R_w2c=R_w2c,
+            visual_roll_rad=visual_roll_rad,
+            visual_roll_conf=visual_roll_conf,
+            scene_up_cam=scene_up_cam,
+            scene_up_conf=scene_up_conf,
+            feet_visible=False,
+            valid_mask=vm0,
+        )
+
+    return calibrate_floor_and_gravity(
+        np.concatenate(lv_chunks, axis=0),
+        np.concatenate(rv_chunks, axis=0),
+        np.concatenate(kp_chunks, axis=0),
+        R_w2c=np.concatenate(R_chunks, axis=0) if R_chunks else None,
+        visual_roll_rad=visual_roll_rad,
+        visual_roll_conf=visual_roll_conf,
+        scene_up_cam=scene_up_cam,
+        scene_up_conf=scene_up_conf,
+        feet_visible=True,
+    )
+
+
 def compute_shoe_optical_flow(
     frame_dir: Path | str,
     kp2d_mhr70: np.ndarray,
     boxes: np.ndarray,
     cam_shake_px: np.ndarray | None = None,
     static_cam: bool = True,
+    valid_mask: np.ndarray | None = None,
+    all_boxes: list[np.ndarray] | None = None,
+    all_valid_masks: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Forward-backward checked LK optical flow around left/right heel and forefoot.
 
@@ -262,6 +371,10 @@ def compute_shoe_optical_flow(
     if T <= 1:
         return flow, valid
 
+    v_mask = np.ones(T, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    if not v_mask.any():
+        return flow, valid
+
     # MHR70 foot indices: left heel=17, left big_toe=15, left small_toe=16; right heel=20, big_toe=18, small_toe=19
     heel_xy = np.stack([kp2d_mhr70[:, 17, :2], kp2d_mhr70[:, 20, :2]], axis=1)  # (T, 2, 2)
     fore_xy = np.stack(
@@ -273,7 +386,7 @@ def compute_shoe_optical_flow(
     )
     pts_foot = np.stack([heel_xy, fore_xy], axis=2)  # (T, 2, 2, 2)
 
-    person_h = float(np.median(boxes[:, 3] - boxes[:, 1]))
+    person_h = float(np.median(boxes[v_mask, 3] - boxes[v_mask, 1]))
     near_r = max(14.0, 0.055 * person_h)
     wide_r = max(22.0, 0.095 * person_h)
     up_shift = 0.016 * person_h  # keypoints sit near sole; shoe texture sits slightly above
@@ -289,7 +402,8 @@ def compute_shoe_optical_flow(
     never = None
     roi_y0, roi_y1, roi_x0, roi_x1 = 0, H, 0, W
     if static_cam and T >= 10:
-        valid_xy = pts_foot[np.isfinite(pts_foot).all(axis=-1)]
+        pts_v = pts_foot[v_mask]
+        valid_xy = pts_v[np.isfinite(pts_v).all(axis=-1)]
         if len(valid_xy) > 0:
             pad_roi = int(wide_r + near_r + 24)
             roi_x0 = max(0, int(np.floor(valid_xy[:, 0].min())) - pad_roi)
@@ -303,15 +417,28 @@ def compute_shoe_optical_flow(
         for si, fi in enumerate(sample_idx):
             crop = grays[fi][roi_y0:roi_y1, roi_x0:roi_x1].astype(np.float32)
             m = np.zeros((rh, rw), dtype=np.uint8)
-            for p in pts_foot[fi].reshape(-1, 2):
-                if np.isfinite(p).all():
-                    cv2.circle(
-                        m,
-                        (int(p[0]) - roi_x0, int(p[1] - up_shift) - roi_y0),
-                        int(wide_r),
-                        1,
-                        -1,
-                    )
+            if v_mask[fi]:
+                for p in pts_foot[fi].reshape(-1, 2):
+                    if np.isfinite(p).all():
+                        cv2.circle(
+                            m,
+                            (int(p[0]) - roi_x0, int(p[1] - up_shift) - roi_y0),
+                            int(wide_r),
+                            1,
+                            -1,
+                        )
+            # In multi-person videos, also mask other people's boxes from the static background estimate
+            if all_boxes is not None:
+                for pi, ob in enumerate(all_boxes):
+                    if all_valid_masks is not None and not bool(all_valid_masks[pi][fi]):
+                        continue
+                    bx1, by1, bx2, by2 = ob[fi]
+                    rx1 = max(0, int(bx1) - roi_x0)
+                    rx2 = min(rw, int(bx2) - roi_x0)
+                    ry1 = max(0, int(by1) - roi_y0)
+                    ry2 = min(rh, int(by2) - roi_y0)
+                    if rx2 > rx1 and ry2 > ry1:
+                        m[ry1:ry2, rx1:rx2] = 1
             crop[m > 0] = np.nan
             stack[si] = crop
         never = np.all(np.isnan(stack), axis=0)
@@ -325,6 +452,8 @@ def compute_shoe_optical_flow(
     close_k = np.ones((9, 9), dtype=np.uint8)
     lk_pad = max(64, int(wide_r * 1.5))
     for t in range(T - 1):
+        if not (v_mask[t] and v_mask[t + 1]):
+            continue
         if bg is not None:
             g_roi = grays[t][roi_y0:roi_y1, roi_x0:roi_x1]
             fg_roi = ((cv2.absdiff(g_roi, bg) > 14) | never).astype(np.uint8)
@@ -450,10 +579,12 @@ def classify_foot_contacts(
     fps: float,
     R_w2c: np.ndarray | None = None,
     feet_visible: bool = True,
+    valid_mask: np.ndarray | None = None,
 ) -> ContactAnalysis:
     """Classify heel/forefoot floor contact and 3-state (airborne/planted/sliding) foot states."""
     T = len(left_heel_verts)
-    if not feet_visible:
+    v_mask = np.ones(T, dtype=bool) if valid_mask is None else np.asarray(valid_mask, dtype=bool)
+    if not feet_visible or not v_mask.any():
         logits = np.full((T, 6), -4.0, dtype=np.float32)
         if T > 1:
             for wi, col in ((62, 4), (41, 5)):
@@ -606,7 +737,7 @@ def classify_foot_contacts(
     # Downward angular coordinate along gravity (-up): larger = closer to floor / lower in image
     ray_down = -np.einsum("tski,i->tsk", rays_p, up)  # (T, 2, 2)
     low_ray_down = ray_down.max(axis=(1, 2))  # (T,) lowest foot part on each frame
-    pel_z_smooth = float(np.median(kps70_cam[:, 9:11, 2])) if T > 0 else 3.0
+    pel_z_smooth = float(np.median(kps70_cam[v_mask, 9:11, 2])) if v_mask.any() else 3.0
     pel_z_smooth = float(np.clip(pel_z_smooth, 0.8, 20.0))
 
     half_w = max(5, int(round(0.55 * fps)))
@@ -670,16 +801,16 @@ def classify_foot_contacts(
                 & (h_smooth[:, s, k] < 0.15)
                 & ~(v_up[:, s, k] > 0.65)
             )
-            c = (c_3d | c_flow | c_grounded_2d) & feet_supporting
+            c = (c_3d | c_flow | c_grounded_2d) & feet_supporting & v_mask
             # Never mark contact during a confirmed high 2D hop where BOTH feet clearly lifted > 7 cm
             c = c & ~((lift_m_2d > 0.070) & (h_smooth[:, s, k] > 0.040))
 
             if T >= 5:
                 c = binary_closing(c, structure=np.ones(3))
                 c = binary_opening(c, structure=np.ones(2))
-            part_contact[:, s, k] = c
+            part_contact[:, s, k] = c & v_mask
 
-    foot_contact = part_contact.any(axis=-1)  # (T, 2)
+    foot_contact = part_contact.any(axis=-1) & v_mask[:, None]  # (T, 2)
 
     # 3-state classification: 0=airborne, 1=planted, 2=sliding
     # Planted if contacting part has floor-plane speed < 0.25 m/s OR verified stationary optical flow < 1.4 px/frame
@@ -700,9 +831,10 @@ def classify_foot_contacts(
         foot_state[planted, s] = 1
         foot_state[sliding, s] = 2
 
-    # Confirmed flight intervals: both feet airborne for >= 2 consecutive frames
-    both_air = ~foot_contact.any(axis=1)
+    # Confirmed flight intervals: both feet airborne for >= 2 consecutive valid frames
+    both_air = (~foot_contact.any(axis=1)) & v_mask
     is_flight = binary_opening(both_air, structure=np.ones(2)) if T >= 4 else both_air
+    is_flight = is_flight & v_mask
 
     # ExMR-compatible static_conf_logits (T, 6): [L_ankle, L_foot, R_ankle, R_foot, L_wrist, R_wrist]
     # Positive logit (>0) when stationary; >1.4 (~sigmoid 0.8) when solidly planted
@@ -719,7 +851,7 @@ def classify_foot_contacts(
     if T > 1:
         for wi, col in ((62, 4), (41, 5)):
             wv = np.linalg.norm(np.gradient(kps70_cam[:, wi], 1.0 / fps, axis=0), axis=-1)
-            logits[:, col] = np.clip((0.15 - wv) / 0.06, -4.0, 3.0)
+            logits[:, col] = np.where(v_mask, np.clip((0.15 - wv) / 0.06, -4.0, 3.0), -4.0)
 
     return ContactAnalysis(
         foot_contact=foot_contact,

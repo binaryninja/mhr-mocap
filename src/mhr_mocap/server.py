@@ -92,12 +92,19 @@ class JobOptionsSchema(BaseModel):
     fps30: bool = False
     export_fps: float | None = Field(default=None, gt=1.0, le=240.0)
     smoothing: Literal["global", "both", "none"] = "global"
-    detector: Literal["yolo11m", "yolo11x"] | None = None
+    detector: Literal[
+        "fasterrcnn_v2", "fasterrcnn_v2_fast", "fcos", "rtdetrv2_r50", "rtdetrv2_r101", "yolo11m", "yolo11x"
+    ] | None = None
     sapiens2_resolution: Literal["448x336", "576x432", "1024x768"] | None = None
     flip_tta: bool | None = None
     use_hand_decoder: bool | None = None
     render: bool = False
     keep_frames: bool = False
+    multi_person: bool = False
+    max_people: int = Field(default=1, ge=0, le=32)
+    min_track_frames: int = Field(default=10, ge=1)
+    min_box_height_frac: float = Field(default=0.12, ge=0.0, le=1.0)
+    interperson_collision: bool = True
 
     def to_options(self, device: str = "cuda") -> Options:
         return Options(
@@ -119,6 +126,11 @@ class JobOptionsSchema(BaseModel):
             render=self.render,
             keep_frames=self.keep_frames,
             device=device,
+            multi_person=self.multi_person,
+            max_people=self.max_people,
+            min_track_frames=self.min_track_frames,
+            min_box_height_frac=self.min_box_height_frac,
+            interperson_collision=self.interperson_collision,
         )
 
 
@@ -346,11 +358,15 @@ class JobWorker:
             if run_json_p.is_file():
                 diagnostics = json.loads(run_json_p.read_text(encoding="utf-8")).get("diagnostics", {})
             if out_dir.is_dir():
-                artifacts = sorted(
-                    f.name
-                    for f in out_dir.iterdir()
-                    if f.is_file() and f.suffix.lower() in ALLOWED_ARTIFACT_EXTS and not f.name.startswith(".")
-                )
+                found_arts: list[str] = []
+                for f in out_dir.iterdir():
+                    if f.is_file() and f.suffix.lower() in ALLOWED_ARTIFACT_EXTS and not f.name.startswith("."):
+                        found_arts.append(f.name)
+                    elif f.is_dir() and f.name.startswith("person_") and not f.name.startswith("."):
+                        for sub in f.iterdir():
+                            if sub.is_file() and sub.suffix.lower() in ALLOWED_ARTIFACT_EXTS and not sub.name.startswith("."):
+                                found_arts.append(f"{f.name}/{sub.name}")
+                artifacts = sorted(found_arts)
             self.store.update(
                 job_id,
                 status="completed",
@@ -617,17 +633,22 @@ def create_app(
         store.update(job_id, status="cancelled", stage="cancelled", finished_at=_utc_now())
         return _format_job(store.get(job_id))  # type: ignore[arg-type]
 
-    @app.get("/v1/jobs/{job_id}/artifacts/{filename}", dependencies=[Depends(verify_auth)])
+    @app.get("/v1/jobs/{job_id}/artifacts/{filename:path}", dependencies=[Depends(verify_auth)])
     def get_artifact(job_id: str, filename: str) -> FileResponse:
         rec = store.get(job_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        # Strict path-traversal guard: reject any directory separators, parent refs, or hidden files
-        if "/" in filename or "\\" in filename or ".." in filename or filename.startswith("."):
+        # Strict path-traversal guard: allow top-level files or single `person_XX/<file>` subfolder only
+        if "\\" in filename or ".." in filename or filename.startswith("/") or filename.startswith("."):
+            raise HTTPException(status_code=400, detail="Invalid artifact filename")
+        parts = Path(filename).parts
+        if len(parts) == 0 or len(parts) > 2 or any(p.startswith(".") or p in ("", ".", "..") for p in parts):
+            raise HTTPException(status_code=400, detail="Invalid artifact filename")
+        if len(parts) == 2 and not parts[0].startswith("person_"):
             raise HTTPException(status_code=400, detail="Invalid artifact filename")
         out_dir = Path(rec["output_dir"]).resolve()
         target = (out_dir / filename).resolve()
-        if target.parent != out_dir or not target.is_file() or target.suffix.lower() not in ALLOWED_ARTIFACT_EXTS:
+        if not target.is_relative_to(out_dir) or not target.is_file() or target.suffix.lower() not in ALLOWED_ARTIFACT_EXTS:
             raise HTTPException(status_code=404, detail="Artifact not found")
         return FileResponse(path=str(target), filename=target.name)
 
