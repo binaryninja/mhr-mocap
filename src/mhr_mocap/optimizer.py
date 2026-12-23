@@ -15,6 +15,7 @@ Two-stage optimization:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import numpy as np
@@ -30,6 +31,8 @@ from mhr_mocap.ground import (
     has_visible_feet,
 )
 from mhr_mocap.mhr_model import MHRBodyModel, rot6d_to_zyx_euler, rotmat_to_rot6d, zyx_euler_to_rotmat
+
+log = logging.getLogger("mhr_mocap.optimizer")
 
 
 @dataclass
@@ -1946,6 +1949,7 @@ def optimize_multi_person_scene(
     feet_vis_list: list[bool] = []
 
     for i in range(N):
+        log.info("Optimizing Stage A (kinematics & identity): person %d/%d", i + 1, N)
         opt_a, _, _ = optimize_sequence(
             mhr_model=mhr_model,
             sam_init=sam_inits[i],
@@ -1984,6 +1988,12 @@ def optimize_multi_person_scene(
         scene_up_cam=scene_up_cam,
         scene_up_conf=scene_up_conf,
     )
+    log.info(
+        "Calibrated shared floor plane across %d people (residual=%.1f mm, depth_span=%.2f m)",
+        N,
+        shared_floor.plane_residual_m * 1000.0,
+        shared_floor.depth_span_m,
+    )
 
     # Refresh cross-person occlusion weights using refined Stage-A depths
     a_depths = [p["cam_t"][:, 2] for p in stage_a_list]
@@ -1996,6 +2006,7 @@ def optimize_multi_person_scene(
     stage_b_list: list[dict[str, np.ndarray]] = []
     contacts_b_list: list[ContactAnalysis] = []
     for i in range(N):
+        log.info("Optimizing Stage B (shared floor & contact physics): person %d/%d", i + 1, N)
         opt_b, _, ca_b = optimize_sequence(
             mhr_model=mhr_model,
             sam_init=sam_inits[i],
@@ -2022,6 +2033,7 @@ def optimize_multi_person_scene(
 
     # 5. Joint inter-person 3D collision avoidance on shared floor
     if interperson_collision:
+        log.info("Checking inter-person 3D collisions across %d people...", N)
         stage_b_list, coll_diag = refine_multi_person_joint(
             mhr_model=mhr_model,
             opt_params_list=stage_b_list,
@@ -2037,6 +2049,12 @@ def optimize_multi_person_scene(
             cfg=cfg,
             R_w2c=R_w2c,
         )
+        log.info(
+            "Inter-person 3D collision pass: ran=%s (max_pen %.1f -> %.1f mm)",
+            coll_diag["ran"],
+            coll_diag["max_pen_before_mm"],
+            coll_diag["max_pen_after_mm"],
+        )
     else:
         coll_diag = {"ran": False, "max_pen_before_mm": 0.0, "max_pen_after_mm": 0.0, "colliding_frames_before": 0, "colliding_frames_after": 0}
 
@@ -2045,6 +2063,7 @@ def optimize_multi_person_scene(
     final_opt_list: list[dict[str, np.ndarray]] = []
     final_contacts_list: list[ContactAnalysis] = []
     for i in range(N):
+        log.info("Optimizing Stage C (hand & wrist polish): person %d/%d", i + 1, N)
         opt_f, _, ca_f = optimize_sequence(
             mhr_model=mhr_model,
             sam_init=sam_inits[i],

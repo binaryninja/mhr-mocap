@@ -547,6 +547,7 @@ def run_video(
 
     # 5. Forward-backward shoe optical flow per person (background-compensated + multi-person masked)
     _report("optical_flow", 0.64)
+    log.info("Computing camera-compensated shoe optical flow (%d %s)...", N, "person" if N == 1 else "people")
     shoe_flow_px_list: list[np.ndarray] = []
     shoe_flow_valid_list: list[np.ndarray] = []
     flow_sig_base = {
@@ -579,6 +580,12 @@ def run_video(
 
     # 6. Differentiable whole-sequence MHR bundle adjustment (single-person OR coupled multi-person!)
     _report("optimizing", 0.72)
+    log.info(
+        "Running differentiable MHR sequence optimization (%d %s, %d frames)...",
+        N,
+        "person" if N == 1 else "people",
+        T,
+    )
     mhr = MHRBodyModel(assets.sam_3d_body, sam3db_repo=assets.sam3db_repo, device=options.device)
     opt_cfg = OptimizerConfig(
         iters_stage1=cfg["iters1"],
@@ -686,6 +693,13 @@ def run_video(
         run_tmp.write_text(json.dumps(run_info, indent=2) + "\n", encoding="utf-8")
         os.replace(run_tmp, output_dir / "run.json")
         _report("completed", 1.0)
+        log.info(
+            "Done in %.1fs -> %s (reproj=%.2f px, floor_res=%.1f mm)",
+            elapsed,
+            output_dir,
+            reproj_err_px,
+            floor_cal.plane_residual_m * 1000.0,
+        )
         return results
 
     # ---- MULTI-PERSON MODE (Shared Floor + 3D Collision Avoidance + ONE Shared World Frame!) ----
@@ -725,6 +739,7 @@ def run_video(
     )
 
     _report("exporting", 0.86)
+    log.info("Exporting shared scene & %d per-person BVH/AMASS/NPZ outputs -> %s", N, output_dir)
     per_person_results: list[dict] = []
     verts_world_list: list[np.ndarray] = []
     people_manifest: list[dict] = []
@@ -884,6 +899,14 @@ def run_video(
     run_tmp.write_text(json.dumps(run_info, indent=2) + "\n", encoding="utf-8")
     os.replace(run_tmp, output_dir / "run.json")
     _report("completed", 1.0)
+    log.info(
+        "Done in %.1fs -> %s (%d people, mean reproj=%.2f px, shared floor_res=%.1f mm)",
+        elapsed,
+        output_dir,
+        N,
+        mean_reproj_px,
+        shared_floor.plane_residual_m * 1000.0,
+    )
 
     return {
         "multi_person": True,
