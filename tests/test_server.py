@@ -15,14 +15,21 @@ from mhr_mocap.assets import Assets
 from mhr_mocap.server import JobStore, create_app, sign_webhook_payload
 
 
-def _wait_terminal(client: TestClient, job_id: str, headers: dict[str, str] | None = None, timeout_s: float = 5.0) -> dict[str, Any]:
+def _wait_terminal(
+    client: TestClient,
+    job_id: str,
+    headers: dict[str, str] | None = None,
+    timeout_s: float = 5.0,
+    wait_webhook: bool = False,
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         r = client.get(f"/v1/jobs/{job_id}", headers=headers or {})
         assert r.status_code == 200
         data = r.json()
         if data["status"] in ("completed", "failed", "cancelled"):
-            return data
+            if not wait_webhook or data.get("webhook_status") is not None:
+                return data
         time.sleep(0.03)
     raise AssertionError(f"Job {job_id} did not reach terminal state within {timeout_s}s")
 
@@ -192,7 +199,7 @@ def test_signed_hmac_webhooks_for_completion_and_failure(tmp_path: Path):
                 },
             )
             assert r1.status_code == 202
-            j1 = _wait_terminal(client, r1.json()["job_id"])
+            j1 = _wait_terminal(client, r1.json()["job_id"], wait_webhook=True)
             assert j1["status"] == "completed"
             assert j1["webhook_status"] == "delivered:200"
 
@@ -205,7 +212,7 @@ def test_signed_hmac_webhooks_for_completion_and_failure(tmp_path: Path):
                 },
             )
             assert r2.status_code == 202
-            j2 = _wait_terminal(client, r2.json()["job_id"])
+            j2 = _wait_terminal(client, r2.json()["job_id"], wait_webhook=True)
             assert j2["status"] == "failed"
             assert "simulated GPU pipeline failure" in (j2["error"] or "")
             assert j2["webhook_status"] == "delivered:200"

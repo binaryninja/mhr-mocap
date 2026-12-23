@@ -53,6 +53,23 @@ def _unit(v: np.ndarray) -> np.ndarray:
     return v / max(n, 1e-8)
 
 
+def has_visible_feet(
+    kp2d_mhr70: np.ndarray,
+    min_foot_kpts: int = 2,
+    conf_thresh: float = 0.25,
+    min_frame_frac: float = 0.15,
+) -> bool:
+    """Return True if feet (ankles/toes/heels, MHR-70 indices 13..20) are visible in the video.
+
+    Guards cropped-leg / waist-up / seated-behind-desk clips against calibrating a floor plane
+    or enforcing foot-grounding contacts on hallucinated off-screen feet.
+    """
+    if kp2d_mhr70 is None or len(kp2d_mhr70) == 0:
+        return True
+    foot_vis = (kp2d_mhr70[:, 13:21, 2] > conf_thresh).sum(axis=1) >= min_foot_kpts
+    return float(foot_vis.mean()) >= min_frame_frac
+
+
 def calibrate_floor_and_gravity(
     left_sole_verts: np.ndarray,
     right_sole_verts: np.ndarray,
@@ -62,6 +79,7 @@ def calibrate_floor_and_gravity(
     visual_roll_conf: float = 0.0,
     scene_up_cam: np.ndarray | None = None,
     scene_up_conf: float = 0.0,
+    feet_visible: bool = True,
 ) -> FloorCalibration:
     """Calibrate world-UP direction and floor offset in frame-0 OpenCV camera coordinates.
 
@@ -137,12 +155,27 @@ def calibrate_floor_and_gravity(
 
     # 2. Extract lowest sole point per foot per frame independently for LEFT and RIGHT feet
     #    ONLY on standing frames (so handstands/freezes never tilt the floor plane!).
+    #    If feet are cropped out of frame (`feet_visible=False`), keep `up_prior` cleanly without
+    #    fitting a floor plane to hallucinated off-screen soles!
     lv_st = lv[st_idx]
     rv_st = rv[st_idx]
     up = up_prior.copy()
     all_pts = None
     d_floor = 0.0
     depth_span = 0.0
+
+    if not feet_visible:
+        final_h = np.minimum(
+            np.percentile(lv_st @ up, 5, axis=1),
+            np.percentile(rv_st @ up, 5, axis=1),
+        )
+        d_floor = float(np.median(final_h))
+        return FloorCalibration(
+            up_cam=up.astype(np.float32),
+            floor_d=d_floor,
+            plane_residual_m=0.0,
+            depth_span_m=0.0,
+        )
 
     for _ in range(8):
         pts_per_foot = []
@@ -245,36 +278,59 @@ def compute_shoe_optical_flow(
     wide_r = max(22.0, 0.095 * person_h)
     up_shift = 0.016 * person_h  # keypoints sit near sole; shoe texture sits slightly above
 
-    # Load grayscale frames
+    # Load grayscale frames once
     grays = [cv2.cvtColor(read_frame_bgr(paths[i]), cv2.COLOR_BGR2GRAY) for i in range(T)]
     H, W = grays[0].shape
+    lk = dict(winSize=(19, 19), maxLevel=4)
 
-    # For static camera, build a clean shoe-masked median background to isolate shoe foreground pixels
+    # For static camera, build a clean shoe-masked median background ONLY over the union shoe ROI
+    # using vectorized NaN median (~100x faster than full-frame np.ma.median with identical values!).
     bg = None
     never = None
+    roi_y0, roi_y1, roi_x0, roi_x1 = 0, H, 0, W
     if static_cam and T >= 10:
+        valid_xy = pts_foot[np.isfinite(pts_foot).all(axis=-1)]
+        if len(valid_xy) > 0:
+            pad_roi = int(wide_r + near_r + 24)
+            roi_x0 = max(0, int(np.floor(valid_xy[:, 0].min())) - pad_roi)
+            roi_x1 = min(W, int(np.ceil(valid_xy[:, 0].max())) + pad_roi)
+            roi_y0 = max(0, int(np.floor(valid_xy[:, 1].min() - up_shift)) - pad_roi)
+            roi_y1 = min(H, int(np.ceil(valid_xy[:, 1].max() - up_shift)) + pad_roi)
+        rh, rw = max(1, roi_y1 - roi_y0), max(1, roi_x1 - roi_x0)
         stride = max(1, T // 30)
         sample_idx = list(range(0, T, stride))
-        stack = np.ma.masked_all((len(sample_idx), H, W), dtype=np.uint8)
+        stack = np.empty((len(sample_idx), rh, rw), dtype=np.float32)
         for si, fi in enumerate(sample_idx):
-            m = np.zeros((H, W), dtype=np.uint8)
+            crop = grays[fi][roi_y0:roi_y1, roi_x0:roi_x1].astype(np.float32)
+            m = np.zeros((rh, rw), dtype=np.uint8)
             for p in pts_foot[fi].reshape(-1, 2):
-                cv2.circle(m, (int(p[0]), int(p[1] - up_shift)), int(wide_r), 1, -1)
-            stack[si] = np.ma.array(grays[fi], mask=m > 0)
-        bg_ma = np.ma.median(stack, axis=0)
-        never = np.ma.getmaskarray(bg_ma)
-        bg = bg_ma.filled(0).astype(np.uint8)
+                if np.isfinite(p).all():
+                    cv2.circle(
+                        m,
+                        (int(p[0]) - roi_x0, int(p[1] - up_shift) - roi_y0),
+                        int(wide_r),
+                        1,
+                        -1,
+                    )
+            crop[m > 0] = np.nan
+            stack[si] = crop
+        never = np.all(np.isnan(stack), axis=0)
+        bg = np.zeros((rh, rw), dtype=np.uint8)
+        if (~never).any():
+            bg[~never] = np.nanmedian(stack[:, ~never], axis=0).astype(np.uint8)
 
-    lk = dict(winSize=(19, 19), maxLevel=4)
     if cam_shake_px is None:
         cam_shake_px = np.zeros((T - 1, 2), dtype=np.float32)
 
+    close_k = np.ones((9, 9), dtype=np.uint8)
+    lk_pad = max(64, int(wide_r * 1.5))
     for t in range(T - 1):
         if bg is not None:
-            fg = ((cv2.absdiff(grays[t], bg) > 14) | never).astype(np.uint8)
-            fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((9, 9), dtype=np.uint8))
+            g_roi = grays[t][roi_y0:roi_y1, roi_x0:roi_x1]
+            fg_roi = ((cv2.absdiff(g_roi, bg) > 14) | never).astype(np.uint8)
+            fg_roi = cv2.morphologyEx(fg_roi, cv2.MORPH_CLOSE, close_k)
         else:
-            fg = np.ones((H, W), dtype=np.uint8)
+            fg_roi = None
 
         for s in range(2):
             for k in range(2):
@@ -283,26 +339,49 @@ def compute_shoe_optical_flow(
                     continue
                 other_dist = float(np.linalg.norm(pts_foot[t, 1 - s] - pts_foot[t, s, k], axis=-1).min())
                 rad = int(min(near_r, max(0.55 * other_dist, 0.35 * near_r, 10.0)))
-                mask = np.zeros((H, W), dtype=np.uint8)
-                cv2.circle(mask, (int(round(c[0])), int(round(c[1]))), rad, 1, -1)
-                roi_mask = (mask * fg) * 255
-                # Fallback to unmasked shoe circle if foreground mask happens to be empty
-                if int(roi_mask.sum()) < 255 * 20:
-                    roi_mask = mask * 255
+                cx_i, cy_i = int(round(c[0])), int(round(c[1]))
+                bx0, bx1 = max(0, cx_i - rad), min(W, cx_i + rad + 1)
+                by0, by1 = max(0, cy_i - rad), min(H, cy_i + rad + 1)
+                if bx1 - bx0 < 5 or by1 - by0 < 5:
+                    continue
+                patch = grays[t][by0:by1, bx0:bx1]
+                mask_p = np.zeros((by1 - by0, bx1 - bx0), dtype=np.uint8)
+                cv2.circle(mask_p, (cx_i - bx0, cy_i - by0), rad, 1, -1)
+                if fg_roi is not None:
+                    fx0, fy0 = max(bx0, roi_x0), max(by0, roi_y0)
+                    fx1, fy1 = min(bx1, roi_x1), min(by1, roi_y1)
+                    fg_p = np.ones_like(mask_p)
+                    if fx1 > fx0 and fy1 > fy0:
+                        fg_p[fy0 - by0 : fy1 - by0, fx0 - bx0 : fx1 - bx0] = fg_roi[
+                            fy0 - roi_y0 : fy1 - roi_y0, fx0 - roi_x0 : fx1 - roi_x0
+                        ]
+                    roi_mask = (mask_p * fg_p) * 255
+                    if int(roi_mask.sum()) < 255 * 20:
+                        roi_mask = mask_p * 255
+                else:
+                    roi_mask = mask_p * 255
                 corners = cv2.goodFeaturesToTrack(
-                    grays[t], maxCorners=45, qualityLevel=0.02, minDistance=4, mask=roi_mask
+                    patch, maxCorners=45, qualityLevel=0.02, minDistance=4, mask=roi_mask
                 )
                 if corners is None or len(corners) < 4:
                     continue
-                p1, ok1, _ = cv2.calcOpticalFlowPyrLK(grays[t], grays[t + 1], corners, None, **lk)
-                p0, ok2, _ = cv2.calcOpticalFlowPyrLK(grays[t + 1], grays[t], p1, None, **lk)
+                # Run pyramidal LK on a padded local crop around the shoe (avoids rebuilding full-HD pyramids!)
+                lx0, lx1 = max(0, bx0 - lk_pad), min(W, bx1 + lk_pad)
+                ly0, ly1 = max(0, by0 - lk_pad), min(H, by1 + lk_pad)
+                corners_loc = corners.copy()
+                corners_loc[:, 0, 0] += float(bx0 - lx0)
+                corners_loc[:, 0, 1] += float(by0 - ly0)
+                g0_c = grays[t][ly0:ly1, lx0:lx1]
+                g1_c = grays[t + 1][ly0:ly1, lx0:lx1]
+                p1, ok1, _ = cv2.calcOpticalFlowPyrLK(g0_c, g1_c, corners_loc, None, **lk)
+                p0, ok2, _ = cv2.calcOpticalFlowPyrLK(g1_c, g0_c, p1, None, **lk)
                 good = (
                     (ok1.ravel() > 0)
                     & (ok2.ravel() > 0)
-                    & (np.linalg.norm((p0 - corners).reshape(-1, 2), axis=1) < 0.85)
+                    & (np.linalg.norm((p0 - corners_loc).reshape(-1, 2), axis=1) < 0.85)
                 )
                 if int(good.sum()) >= 4:
-                    disp = (p1 - corners).reshape(-1, 2)[good]
+                    disp = (p1 - corners_loc).reshape(-1, 2)[good]
                     flow[t, s, k] = np.median(disp, axis=0) - cam_shake_px[t]
                     valid[t, s, k] = True
 
@@ -370,9 +449,28 @@ def classify_foot_contacts(
     shoe_flow_valid: np.ndarray,
     fps: float,
     R_w2c: np.ndarray | None = None,
+    feet_visible: bool = True,
 ) -> ContactAnalysis:
     """Classify heel/forefoot floor contact and 3-state (airborne/planted/sliding) foot states."""
     T = len(left_heel_verts)
+    if not feet_visible:
+        logits = np.full((T, 6), -4.0, dtype=np.float32)
+        if T > 1:
+            for wi, col in ((62, 4), (41, 5)):
+                wv = np.linalg.norm(np.gradient(kps70_cam[:, wi], 1.0 / fps, axis=0), axis=-1)
+                logits[:, col] = np.clip((0.15 - wv) / 0.06, -4.0, 3.0)
+        return ContactAnalysis(
+            foot_contact=np.zeros((T, 2), dtype=bool),
+            foot_state=np.zeros((T, 2), dtype=np.uint8),
+            part_contact=np.zeros((T, 2, 2), dtype=bool),
+            part_height=np.zeros((T, 2, 2), dtype=np.float32),
+            is_flight=np.zeros(T, dtype=bool),
+            shoe_flow_px=shoe_flow_px,
+            shoe_flow_valid=shoe_flow_valid,
+            floor_hit=np.zeros((T, 2, 3, 3), dtype=np.float32),
+            floor_vel_mps=np.zeros((max(0, T - 1), 2, 2, 3), dtype=np.float32),
+            static_conf_logits=logits,
+        )
     up = floor_cal.up_cam.astype(np.float64)
     d = float(floor_cal.floor_d)
 

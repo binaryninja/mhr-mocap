@@ -89,6 +89,7 @@ class Options:
 def _free_gpu() -> None:
     gc.collect()
     if torch.cuda.is_available():
+        torch.cuda.synchronize()
         torch.cuda.empty_cache()
 
 
@@ -188,7 +189,7 @@ def run_video(
     eff_f_mm = options.f_mm
 
     if options.scene_calib or (options.f_mm is None and options.auto_fov):
-        sc_sig = {**base_sig, "static_cam": options.static_cam, "model": "moge2-vitl-normal"}
+        sc_sig = {**base_sig, "static_cam": options.static_cam, "model": "moge2-vitl-normal", "v": 2}
         sc_cache = _cache_load(cache / "scene_calib.pt", sc_sig)
         if sc_cache is None:
             sc = estimate_scene_calibration(frame_dir, boxes, fps=fps, static_cam=options.static_cam, device=options.device)
@@ -289,7 +290,7 @@ def run_video(
         iters_stage3=cfg["iters3"],
         static_cam=options.static_cam,
         smooth_incam_s=0.0 if options.smoothing == "none" else (0.030 if options.smoothing == "both" else 0.016),
-        smooth_global_s=0.0 if options.smoothing == "none" else (0.044 if options.smoothing == "both" else 0.040),
+        smooth_global_s=0.0 if options.smoothing == "none" else (0.048 if options.smoothing == "both" else 0.045),
     )
     opt_params, floor_cal, contacts = optimize_sequence(
         mhr_model=mhr,
@@ -340,11 +341,14 @@ def run_video(
     joints_2d = project_joints_2d(joints_incam, K_fullimg)
 
     # Rest pose in native Y-up frame for canonical joint rotations & BVH rest offsets
+    # Use skeletal pivots (`use_skel_pivots=True`) so BVH FK stays < 0.5 mm exact!
     rest = mhr.rest_pose(torch.from_numpy(opt_params["scale"]), torch.from_numpy(opt_params["shape"]))
     rest_jcoords = rest["jcoords"][0].cpu().numpy()
     rest_kps70 = rest["kps70"][0].cpu().numpy()
     rest_jrots = rest["jrots_native"][0].cpu().numpy()
-    rest_joints_76 = extract_76_joints(rest_jcoords[None], rest_kps70[None], mhr.joint_names)[0]
+    rest_joints_76 = extract_76_joints(
+        rest_jcoords[None], rest_kps70[None], mhr.joint_names, use_skel_pivots=True
+    )[0]
 
     smplx_incam, _ = extract_canonical_smplx_params(
         jrots_native=opt_params["jrots_native"],

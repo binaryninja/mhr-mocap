@@ -1,0 +1,13 @@
+{
+  "w_mpjpe_100_mm": 80.95,
+  "wa_mpjpe_100_mm": 54.33,
+  "rte_mm": 60.33,
+  "rte_pct": 2.85,
+  "world_y_std_mm": 24.79,
+  "world_acc_err_mps2": 35.336,
+  "world_travel_m": 1.835,
+  "gt_travel_m": 1.856,
+  "hop_peak_mm": 244.0,
+  "gt_hop_peak_mm": 267.0,
+  "end_tilt_deg": 0.34
+}

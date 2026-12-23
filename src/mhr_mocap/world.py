@@ -163,6 +163,30 @@ def compute_world_transform(
                 dp_world[t, 2] = dp_s[2]
                 has_ground_vel[t] = True
 
+    # Camera dolly velocity compensation for ungrounded / airborne flight frames:
+    # On every grounded step (planted or sliding), dp_cam = dp_world - v_cam_world, so
+    # v_cam_world = dp_world - dp_cam directly observes the camera's world XZ dolly velocity!
+    # Smoothly interpolate & low-pass filter v_cam_world across grounded steps and add it back
+    # on ungrounded/flight steps so mid-air hops preserve true world travel during camera dollies.
+    if T >= 5 and has_ground_vel.sum() >= 5 and (~has_ground_vel).any():
+        v_cam_obs = dp_world[:, [0, 2]] - dp_cam[:, [0, 2]]  # (T-1, 2)
+        g_idx = np.flatnonzero(has_ground_vel)
+        max_vcam = 3.0 / max(fps, 1.0)  # physical ceiling: 3 m/s handheld camera dolly
+        v_g = np.clip(v_cam_obs[g_idx], -max_vcam, max_vcam)
+        t_idx = np.arange(T - 1, dtype=np.float64)
+        v_cam_est = np.column_stack(
+            [
+                np.interp(t_idx, g_idx, v_g[:, 0]),
+                np.interp(t_idx, g_idx, v_g[:, 1]),
+            ]
+        )
+        sig_cam = max(4.0, 0.40 * fps)
+        v_cam_est[:, 0] = gaussian_filter1d(v_cam_est[:, 0], sigma=sig_cam, mode="nearest")
+        v_cam_est[:, 1] = gaussian_filter1d(v_cam_est[:, 1], sigma=sig_cam, mode="nearest")
+        ungrounded = ~has_ground_vel
+        dp_world[ungrounded, 0] = dp_cam[ungrounded, 0] + v_cam_est[ungrounded, 0]
+        dp_world[ungrounded, 2] = dp_cam[ungrounded, 2] + v_cam_est[ungrounded, 1]
+
     # Ballistic horizontal inertia across confirmed flight intervals (Newton's 1st Law):
     # Horizontal velocity in mid-air is constant (= mean velocity across the flight interval),
     # eliminating mid-air depth pumping while preserving 100% of real standing/running jump travel!

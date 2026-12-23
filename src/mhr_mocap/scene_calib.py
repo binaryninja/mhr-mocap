@@ -46,26 +46,35 @@ def _extract_floor_normal(
     nrm: np.ndarray,
     mask: np.ndarray,
     box: np.ndarray | None,
+    pts: np.ndarray | None = None,
 ) -> tuple[np.ndarray | None, float]:
-    """Extract background floor surface normal (pointing world UP, y < 0 in OpenCV cam coords)."""
+    """Extract background floor surface normal (pointing world UP, y < 0 in OpenCV cam coords).
+
+    When MoGe-2's 3D point cloud `pts` is provided, fits a deterministic vectorized RANSAC + SVD
+    3D floor plane and fuses it with the surface-normal median using pure geometric weights driven
+    by the 3D floor depth baseline (`span_z`) and normal-map angular dispersion (`ang_mad`):
+    - Crisp near-field indoor floors (short `span_z`, low `ang_mad`) favor the affine-invariant
+      surface-normal head.
+    - Wide outdoor/distant floors (large `span_z`) or noisy normal patches (high `ang_mad`) favor
+      the global 3D RANSAC plane fit, cutting worst-case tilt across both indoor and outdoor scenes.
+    """
     H, W = mask.shape
     m = mask.copy()
     if box is not None and np.isfinite(box).all():
         x1, y1, x2, y2 = box
-        pad_x = 0.08 * (x2 - x1)
-        pad_y = 0.05 * (y2 - y1)
+        pad_x = 0.10 * (x2 - x1)
+        pad_y = 0.06 * (y2 - y1)
         m[
             max(0, int(y1 - pad_y)) : min(H, int(y2 + pad_y)),
             max(0, int(x1 - pad_x)) : min(W, int(x2 + pad_x)),
         ] = False
 
-    # Sample lower 45% of image where normals point roughly upward (OpenCV Y-down -> floor normal y < -0.78)
+    # 1. Surface-normal median over lower-image upward-facing floor pixels
     y0 = int(0.55 * H)
     bot = nrm[y0:]
     bmsk = m[y0:]
     fl = bmsk & (bot[..., 1] < -0.78)
     if int(fl.sum()) < 300:
-        # Relax slightly to whole frame below horizon in case camera is tilted strongly
         fl_all = m & (nrm[..., 1] < -0.82)
         if int(fl_all.sum()) < 300:
             return None, 0.0
@@ -73,16 +82,110 @@ def _extract_floor_normal(
     else:
         pts_n = bot[fl]
 
-    u = np.median(pts_n, axis=0).astype(np.float64)
-    norm = float(np.linalg.norm(u))
+    u_med = np.median(pts_n, axis=0).astype(np.float64)
+    norm = float(np.linalg.norm(u_med))
     if norm < 1e-6:
         return None, 0.0
-    u /= norm
-    # Honest confidence from angular dispersion (MAD in degrees) and pixel coverage
-    ang_mad = float(np.median(np.degrees(np.arccos(np.clip(pts_n @ u, -1.0, 1.0)))))
+    u_med /= norm
+    ang_mad = float(np.median(np.degrees(np.arccos(np.clip(pts_n @ u_med, -1.0, 1.0)))))
     cov = float(np.clip(len(pts_n) / 5000.0, 0.2, 1.0))
     tight = float(np.clip(1.0 - ang_mad / 12.0, 0.05, 1.0))
-    return u.astype(np.float32), float(cov * tight)
+    c_med = float(cov * tight)
+
+    if pts is None:
+        return u_med.astype(np.float32), c_med
+
+    # 2. Deterministic vectorized 3D RANSAC + Huber-SVD floor plane on MoGe-2 3D point cloud
+    u_pts, c_pts, span_z = _fit_floor_plane_3d(pts, nrm, m)
+    if u_pts is None or c_pts <= 0.05:
+        return u_med.astype(np.float32), c_med
+
+    # Pure geometry-adaptive fusion weight:
+    # - Large 3D depth span (span_z > 3.5 m) gives long lever arm for 3D plane fitting
+    # - High normal-map dispersion (ang_mad > 0.85 deg) indicates noisy local surface normals
+    w_span = float(np.clip((span_z - 3.5) / 3.0, 0.0, 1.0))
+    w_disp = float(np.clip((ang_mad - 0.85) / 0.50, 0.0, 1.0))
+    w_pts = float(np.clip(0.15 + 0.70 * max(w_span, w_disp), 0.15, 0.85))
+    u_fused = w_pts * u_pts.astype(np.float64) + (1.0 - w_pts) * u_med
+    u_fused /= max(float(np.linalg.norm(u_fused)), 1e-8)
+    c_fused = float(np.clip(w_pts * c_pts + (1.0 - w_pts) * c_med, 0.05, 1.0))
+    return u_fused.astype(np.float32), c_fused
+
+
+def _fit_floor_plane_3d(
+    pts: np.ndarray,
+    nrm: np.ndarray,
+    masked_bg: np.ndarray,
+    n_iter: int = 350,
+    thresh_rel: float = 0.015,
+) -> tuple[np.ndarray | None, float, float]:
+    """Deterministic vectorized RANSAC + 2-iter SVD plane fit on masked 3D floor points."""
+    H = masked_bg.shape[0]
+    y0 = int(0.55 * H)
+    fl = masked_bg[y0:] & (nrm[y0:, :, 1] < -0.82) & np.isfinite(pts[y0:]).all(axis=-1)
+    if int(fl.sum()) < 300:
+        fl_all = masked_bg & (nrm[..., 1] < -0.82) & np.isfinite(pts).all(axis=-1)
+        if int(fl_all.sum()) < 300:
+            return None, 0.0, 0.0
+        pts_fl = pts[fl_all].astype(np.float64)
+    else:
+        pts_fl = pts[y0:][fl].astype(np.float64)
+
+    z = pts_fl[:, 2]
+    z_lo, z_hi = np.percentile(z, [5, 88])
+    pts_fl = pts_fl[(z >= max(0.3, z_lo)) & (z <= z_hi)]
+    if len(pts_fl) < 200:
+        return None, 0.0, 0.0
+
+    rng = np.random.default_rng(12345)
+    if len(pts_fl) > 5000:
+        pts_fl = pts_fl[rng.choice(len(pts_fl), 5000, replace=False)]
+
+    z_med = float(np.median(pts_fl[:, 2]))
+    thresh = max(0.020, thresh_rel * z_med)
+
+    idx = rng.integers(0, len(pts_fl), size=(n_iter, 3))
+    p0, p1, p2 = pts_fl[idx[:, 0]], pts_fl[idx[:, 1]], pts_fl[idx[:, 2]]
+    ns = np.cross(p1 - p0, p2 - p0)
+    nms = np.linalg.norm(ns, axis=-1, keepdims=True)
+    ok = nms[:, 0] > 1e-6
+    ns, p0 = ns[ok] / nms[ok], p0[ok]
+    flip = ns[:, 1] > 0
+    ns[flip] = -ns[flip]
+    keep = ns[:, 1] < -0.78
+    ns, p0 = ns[keep], p0[keep]
+    if len(ns) == 0:
+        return None, 0.0, 0.0
+
+    ds = np.einsum("ij,ij->i", ns, p0)
+    eval_pts = pts_fl[:1500]
+    counts = (np.abs(ns @ eval_pts.T - ds[:, None]) < thresh).sum(axis=1)
+    n_best = ns[int(np.argmax(counts))]
+    d_best = float(np.median(pts_fl @ n_best))
+    inl_mask = np.abs(pts_fl @ n_best - d_best) < thresh
+    if int(inl_mask.sum()) < 100:
+        return None, 0.0, 0.0
+
+    inl = pts_fl[inl_mask]
+    for _ in range(2):
+        c = inl.mean(axis=0)
+        _, _, vh = np.linalg.svd(inl - c, full_matrices=False)
+        n_best = vh[-1]
+        if n_best[1] > 0:
+            n_best = -n_best
+        n_best /= max(float(np.linalg.norm(n_best)), 1e-8)
+        d_best = float(np.median(pts_fl @ n_best))
+        inl_mask = np.abs(pts_fl @ n_best - d_best) < thresh
+        if int(inl_mask.sum()) >= 100:
+            inl = pts_fl[inl_mask]
+
+    inlier_ratio = float(inl_mask.mean())
+    mad = float(np.median(np.abs(inl @ n_best - d_best)))
+    span_z = float(np.percentile(inl[:, 2], 90) - np.percentile(inl[:, 2], 10))
+    flatness = float(np.clip(1.0 - mad / (0.6 * thresh), 0.1, 1.0))
+    span_conf = float(np.clip(span_z / max(0.35 * z_med, 0.5), 0.20, 1.0))
+    conf = float(np.clip(inlier_ratio * flatness * span_conf, 0.05, 1.0))
+    return n_best.astype(np.float32), conf, span_z
 
 
 def estimate_scene_calibration(
@@ -150,10 +253,11 @@ def estimate_scene_calibration(
                 if np.isfinite(f_px) and f_px > 50.0:
                     fs.append(f_px)
                 nrm = out["normal"].detach().cpu().numpy() if out.get("normal") is not None else None
+                pts = out["points"].detach().cpu().numpy() if out.get("points") is not None else None
                 msk = out["mask"].detach().cpu().numpy()
                 if nrm is not None:
                     box_fi = boxes[int(fi)] if boxes is not None and int(fi) < len(boxes) else None
-                    u, c = _extract_floor_normal(nrm, msk, box_fi)
+                    u, c = _extract_floor_normal(nrm, msk, box_fi, pts=pts)
                 else:
                     u, c = None, 0.0
                 if u is None:
@@ -166,6 +270,7 @@ def estimate_scene_calibration(
         del model
         gc.collect()
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
 
     f_med = float(np.median(fs)) if fs else None

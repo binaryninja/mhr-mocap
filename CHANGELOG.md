@@ -2,6 +2,30 @@
 
 All notable changes to `mhr-mocap` are documented here.
 
+## [1.2.0] - 2026-12-23
+
+Comprehensive Weakness Audit, Algorithmic Upgrades, Speedups, and Multi-Video CUDA Stability Release.
+
+### Improved
+- **Anatomical elbow mapping (`mapping.py`, `pipeline.py`):** Maps `left_elbow`/`right_elbow` in `extract_76_joints` to MHR-70 anatomical elbow centers (`kps70[:, 7:9]`), removing the `~15–16 mm` lateral offset of MHR's internal `l_lowarm`/`r_lowarm` pivot while passing `use_skel_pivots=True` for BVH rest offsets (`< 0.5 mm` FK parity preserved). Cuts real-dance held-out `RTMW-x` arm error from `10.72 → 9.08 px` (`-41%` vs ExMR) and improves `PA-MPJPE` across AIST++ (`-0.84 mm`) and ASPset-510 (`-1.16 mm`).
+- **Geometry-adaptive 3D point-plane RANSAC floor calibration (`scene_calib.py`):** Adds deterministic vectorized 3D RANSAC + Huber-SVD floor plane fitting on MoGe-2's person-masked 3D point cloud, fused with the surface-normal median using pure physical geometry (`span_z` depth baseline and `ang_mad` normal dispersion). Cuts floor tilt across both AIST++ indoor (`0.97° → 0.85°` autoK, `0.92° → 0.79°` knownK; `gBR` `2.56° → 0.62°`) and ASPset-510 outdoor (`1.97° → 1.53°` autoK, `1.91° → 1.51°` knownK; `-22%`).
+- **Balanced hip keypoint weight, distant-camera depth convergence & matched global smoothness (`optimizer.py`):**
+  - Lowers hip 2D keypoint role weight (`1.25 → 0.40`) to prevent Sapiens2's external iliac-crest hip convention from pulling MHR's internal pelvis upward relative to ankles (`-2.36 mm` AIST++ ankles, `-1.85 mm` AIST++ `W-MPJPE₁₀₀`).
+  - Raises perspective distance LR scaling cap (`z_lr_scale`: `2.0 → 4.0`, Stage-B `cam_t` LR `0.018 * z_lr_scale`) so distant `15–20 m` athletes converge cleanly within 130 iterations (`-10.9 mm` combined ASPset-510 `W-MPJPE₁₀₀`, `-8.2 mm` on strictly unseen holdout).
+  - Refines matched smooth global FK polish (`smooth_global_s = 0.045`, keeping `smooth_incam_s = 0.016` crisp), flipping real-dance global acceleration (`11.43 → 10.52 m/s²` vs ExMR `11.01`) and global jerk (`196.8` vs ExMR `214.1`) to beat ExMR on all 6/6 clips.
+- **Hands v1.2 guards & 2-frame wrist despiking (`optimizer.py`):**
+  - Adds `despike_wrist_body_pose` to suppress isolated 1–2 frame SAM 3D Body forearm-twist/wrist Euler flips.
+  - Adds cross-hand swap rejection, tighter soft anatomical span gating (`1.45×` ramp, `1.85×` cutoff), 1-frame wrist-relative teleport spike attenuation, and stronger Stage-C 3D finger smoothness (`w_hand_acc_3d=115k`, `w_hand_jerk_3d=140k`). Cuts combined 6-clip 3D finger jerk by `-19.5%` (`285.4 → 229.8 m/s³`, `-23%` vs ExMR) and beats ExMR on **all 7/7 metrics across all 6/6 clips** (including both strictly unseen holdouts).
+- **Moving-camera dolly velocity compensation during airborne flight (`world.py`):** Estimates smooth low-frequency world camera dolly velocity (`dp_world - dp_cam`) from grounded steps and applies it to ungrounded/flight steps. Cuts synthetic moving-camera `W-MPJPE₁₀₀` `94.13 → 80.95 mm` (`-14%`), `RTE` `3.09% → 2.85%`, and restores world travel from `1.69 → 1.835 m` (vs `1.856 m` GT).
+- **Cropped-leg / upper-body automatic visibility guard (`ground.py`, `optimizer.py`):** Adds `has_visible_feet` so waist-up / cropped-leg clips skip floor-plane fitting and Stage-B foot grounding instead of hallucinating contacts on off-screen feet.
+
+### Performance & Reliability
+- **68.9× faster shoe optical flow (`ground.py`):** Vectorized cropped shoe-union ROI background median (`np.nanmedian` instead of full-frame `np.ma.median`) and padded local-crop pyramidal LK (`84.3 s → 1.22 s` on 1080p clips, `0.0004 px` median diff).
+- **53× faster warm `MHRBodyModel` startup (`mhr_model.py`):** Disk-caches the ~12 MB extracted MHR head buffers under `~/.cache/mhr_mocap/` keyed by `(path, size, mtime)`, cutting warm load from `8.0 s → 0.15 s`.
+- **Fixed multi-video Blackwell/CUDA 12.8 `CUBLAS_STATUS_INTERNAL_ERROR` & silent GEMM corruption (`tracker.py`, `pipeline.py`, `scene_calib.py`):** Added `_preserve_cublas_workspace()` around Ultralytics `YOLO` import/tracking to prevent mid-process `CUBLAS_WORKSPACE_CONFIG=":4096:8"` mutation after cuBLAS handles are active, plus explicit `torch.cuda.synchronize()` before `torch.cuda.empty_cache()`. Verified across 16 consecutive videos in a single process.
+- **Improved ByteTrack ID stitching (`tracker.py`):** Checks all person detections on missing frames by max IoU rather than only the single largest box.
+- **Stabilized async webhook test (`tests/test_server.py`)** and added unit tests for all v1.2 upgrades (`22/22` passing).
+
 ## [1.1.0] - 2026-12-22
 
 Dedicated Hand Perception & Stage-C Articulated Hand Optimization Upgrade.

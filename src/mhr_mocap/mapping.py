@@ -107,11 +107,21 @@ def extract_76_joints(
     jcoords: np.ndarray,
     kps70: np.ndarray,
     mhr_joint_names: list[str],
+    use_skel_pivots: bool = False,
 ) -> np.ndarray:
-    """Assemble (T, 76, 3) joints in exact ExMR joint_names order from MHR jcoords & kps70."""
+    """Assemble (T, 76, 3) joints in exact ExMR joint_names order from MHR jcoords & kps70.
+
+    By default (`use_skel_pivots=False`), uses MHR-70's anatomical elbow centers (`kps70[:, 7:9]`)
+    for `left_elbow`/`right_elbow` (indices 18/19) to eliminate the ~15 mm lateral offset of MHR's
+    internal `l_lowarm`/`r_lowarm` skeletal pivot. Pass `use_skel_pivots=True` when building the
+    rest skeleton for BVH export so forward kinematics preserves exact `< 0.5 mm` skeletal parity.
+    """
     name_to_idx = {n: i for i, n in enumerate(mhr_joint_names)}
     pos_idx = [name_to_idx[n] for n in SMPLX55_TO_MHR_POS_NAME]
-    skel55 = jcoords[:, pos_idx]  # (T, 55, 3)
+    skel55 = jcoords[:, pos_idx].copy()  # (T, 55, 3)
+    if not use_skel_pivots:
+        skel55[:, 18] = kps70[:, 7]  # left_elbow anatomical center
+        skel55[:, 19] = kps70[:, 8]  # right_elbow anatomical center
     surf21 = kps70[:, list(SURFACE21_TO_MHR70_IDX)]  # (T, 21, 3)
     return np.concatenate([skel55, surf21], axis=1).astype(np.float32)
 

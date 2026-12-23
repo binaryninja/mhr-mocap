@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mhr-mocap"
-version = "1.1.0"
+version = "1.2.0"
 description = "World-grounded differentiable 3D human body, foot, and hand motion capture built on Meta MHR (zero SMPL-X/MANO required)."
 readme = "README.md"
 license = "Apache-2.0"

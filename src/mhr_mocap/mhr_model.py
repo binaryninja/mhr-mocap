@@ -7,6 +7,8 @@ and mesh/joint export with minimal VRAM (~250 MB) and zero SMPL-X/MANO dependenc
 
 from __future__ import annotations
 
+import hashlib
+import os
 import sys
 from pathlib import Path
 
@@ -44,9 +46,8 @@ class MHRBodyModel(nn.Module):
             p.requires_grad = False
 
         # Extract only the small MHR head buffers from model.ckpt (no backbone needed!)
-        raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
-        sd = raw["state_dict"] if "state_dict" in raw else raw
-        prefix = "head_pose."
+        # Cache the ~12 MB extracted buffers in ~/.cache/mhr_mocap keyed by (path, size, mtime)
+        # so warm runs skip re-reading the 2.1 GB SAM 3D Body zip checkpoint (~8.0s -> ~0.1s!).
         needed = (
             "scale_mean",
             "scale_comps",
@@ -57,16 +58,49 @@ class MHRBodyModel(nn.Module):
             "hand_joint_idxs_right",
             "keypoint_mapping",
         )
+        buffers: dict[str, torch.Tensor] | None = None
+        buf_cache_path: Path | None = None
+        try:
+            st = ckpt_path.stat()
+            sig = hashlib.sha1(
+                f"{ckpt_path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()
+            ).hexdigest()[:16]
+            cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mhr_mocap"
+            buf_cache_path = cache_dir / f"mhr_head_buffers_{sig}.pt"
+            if buf_cache_path.is_file():
+                cached = torch.load(str(buf_cache_path), map_location="cpu", weights_only=True)
+                if isinstance(cached, dict) and all(k in cached for k in needed):
+                    buffers = cached
+        except Exception:
+            buffers = None
+            buf_cache_path = None
+
+        if buffers is None:
+            raw = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+            sd = raw["state_dict"] if "state_dict" in raw else raw
+            prefix = "head_pose."
+            buffers = {}
+            for name in needed:
+                key = prefix + name
+                if key not in sd:
+                    raise KeyError(f"Expected buffer {key} in {ckpt_path}")
+                val = sd[key].detach().clone()
+                if name == "hand_pose_comps":
+                    # SAM 3D Body overwrites hand_pose_comps to identity after loading (see sam3d_body.py)
+                    val = torch.eye(54, dtype=val.dtype)
+                buffers[name] = val
+            del raw, sd
+            if buf_cache_path is not None:
+                try:
+                    buf_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = buf_cache_path.with_suffix(".tmp.pt")
+                    torch.save(buffers, str(tmp))
+                    os.replace(tmp, buf_cache_path)
+                except Exception:
+                    pass
+
         for name in needed:
-            key = prefix + name
-            if key not in sd:
-                raise KeyError(f"Expected buffer {key} in {ckpt_path}")
-            val = sd[key].detach().clone()
-            if name == "hand_pose_comps":
-                # SAM 3D Body overwrites hand_pose_comps to identity after loading (see sam3d_body.py)
-                val = torch.eye(54, dtype=val.dtype)
-            self.register_buffer(name, val, persistent=False)
-        del raw, sd
+            self.register_buffer(name, buffers[name], persistent=False)
 
         # Precompute sparse 70-keypoint regressor (rows 0..69 of 308)
         self.register_buffer("kp70_mapping", self.keypoint_mapping[:70].clone(), persistent=False)

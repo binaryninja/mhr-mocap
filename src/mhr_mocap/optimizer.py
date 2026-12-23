@@ -26,6 +26,7 @@ from mhr_mocap.ground import (
     FloorCalibration,
     calibrate_floor_and_gravity,
     classify_foot_contacts,
+    has_visible_feet,
 )
 from mhr_mocap.mhr_model import MHRBodyModel, rot6d_to_zyx_euler, rotmat_to_rot6d, zyx_euler_to_rotmat
 
@@ -76,18 +77,18 @@ class OptimizerConfig:
     w_hand_2d_bone: float = 650.0
     w_hand_3d: float = 12000.0
     w_hand_3d_z_mult: float = 3.5
-    w_hand_acc_3d: float = 70000.0
-    w_hand_jerk_3d: float = 65000.0
+    w_hand_acc_3d: float = 115000.0
+    w_hand_jerk_3d: float = 140000.0
     w_hand_vel_z: float = 9000.0
-    w_hand_acc_wrist: float = 110.0
-    w_hand_acc_param: float = 75.0
+    w_hand_acc_wrist: float = 260.0
+    w_hand_acc_param: float = 140.0
     # Denoising sigma (seconds) applied ONLY to the raw per-frame SAM 3D Body PRIOR targets (never blurs 2D!)
     prior_denoise_s: float = 0.055
     # Separate matched zero-phase polish: incam stays crisp (~0.5 frame) for sharp 2D alignment,
-    # global gets smooth (~1.2 frame) matched FK polish; because grot6d is already optimizer-smoothed,
+    # global gets smooth (~1.35 frame) matched FK polish; because grot6d is already optimizer-smoothed,
     # camera-world gravity spread stays < 0.5 deg (3-5x tighter than ExMR)!
     smooth_incam_s: float = 0.016
-    smooth_global_s: float = 0.040
+    smooth_global_s: float = 0.045
 
 
 # MHR body_pose indices for forearm pronation/supination twist + 2-DOF wrist flexion/deviation:
@@ -135,26 +136,52 @@ def interpolate_invalid_frames(arr: np.ndarray, valid: np.ndarray) -> np.ndarray
     return flat.reshape(out.shape)
 
 
+def despike_wrist_body_pose(bpose: np.ndarray, thresh_rad: float = 0.65) -> np.ndarray:
+    """Despike isolated 1-2 frame forearm-twist / wrist Euler flips from SAM 3D Body hand fusion."""
+    out = np.asarray(bpose, dtype=np.float32).copy()
+    T = len(out)
+    if T < 5:
+        return out
+    for col in WRIST_BODY_IDXS:
+        x = out[:, col].copy()
+        for t in range(1, T - 1):
+            nb = 0.5 * (x[t - 1] + x[t + 1])
+            if abs(x[t] - nb) > thresh_rad and abs(x[t + 1] - x[t - 1]) < thresh_rad:
+                x[t] = nb
+        for t in range(1, T - 2):
+            nb0, nb1 = x[t - 1], x[t + 2]
+            if abs(nb1 - nb0) < thresh_rad:
+                mid = 0.5 * (nb0 + nb1)
+                if abs(x[t] - mid) > thresh_rad and abs(x[t + 1] - mid) > thresh_rad:
+                    x[t] = (2.0 * nb0 + nb1) / 3.0
+                    x[t + 1] = (nb0 + 2.0 * nb1) / 3.0
+        out[:, col] = x
+    return out
+
+
 def _compute_hand_scales_and_weights(
     kp2d_tgt: torch.Tensor,
     kp2d_conf: torch.Tensor,
     flip_err: torch.Tensor,
     bbox_h: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Compute per-hand pixel scales (T, 2) and Flip-TTA + outlier-gated finger weights (T, 20) per side."""
+    """Compute per-hand pixel scales (T, 2) and Flip-TTA + swap/spike-gated finger weights (T, 20) per side."""
     dev = kp2d_tgt.device
+    T = kp2d_tgt.shape[0]
     role20 = torch.tensor(_FINGER_ROLE_20, device=dev, dtype=torch.float32)
 
     hand_scales = []
     finger_weights = []
     wrist_ok_list = []
-    for f_idxs, w_idx, mcp_idx, tip_idx in (
-        (_L_FINGER_IDXS, _L_WRIST_IDX, 53, 50),  # left hand: middle MCP=53, middle tip=50
-        (_R_FINGER_IDXS, _R_WRIST_IDX, 32, 29),  # right hand: middle MCP=32, middle tip=29
+    for f_idxs, w_idx, opp_w_idx, mcp_idx, tip_idx in (
+        (_L_FINGER_IDXS, _L_WRIST_IDX, _R_WRIST_IDX, 53, 50),  # left hand: middle MCP=53, middle tip=50
+        (_R_FINGER_IDXS, _R_WRIST_IDX, _L_WRIST_IDX, 32, 29),  # right hand: middle MCP=32, middle tip=29
     ):
         w_xy = kp2d_tgt[:, w_idx]  # (T, 2)
         w_c = kp2d_conf[:, w_idx]
         w_fe = flip_err[:, w_idx]
+        opp_xy = kp2d_tgt[:, opp_w_idx]
+        opp_c = kp2d_conf[:, opp_w_idx]
         f_xy = kp2d_tgt[:, list(f_idxs)]  # (T, 20, 2)
         f_c = kp2d_conf[:, list(f_idxs)]
         f_fe = flip_err[:, list(f_idxs)]
@@ -163,27 +190,46 @@ def _compute_hand_scales_and_weights(
         d_mcp = (kp2d_tgt[:, mcp_idx] - w_xy).norm(dim=-1) * 2.1
         d_tip = (kp2d_tgt[:, tip_idx] - w_xy).norm(dim=-1)
         raw_span = torch.maximum(d_mcp, d_tip)
-        # Fallback to ~11% of body height where wrist/middle keypoints have low confidence
         fallback = (0.11 * bbox_h).clamp(min=36.0)
         good_span = (w_c > 0.30) & (kp2d_conf[:, mcp_idx] > 0.30) & (w_fe < 25.0) & (flip_err[:, mcp_idx] < 25.0)
         span = torch.where(good_span, raw_span, fallback).clamp(min=36.0)
-        # Smooth hand span temporally via median over valid frames (prevents fist-curl scale collapse)
         if good_span.sum() >= 3:
             med_span = span[good_span].median()
             span = span.clamp(min=float(med_span * 0.65), max=float(med_span * 1.65))
 
-        # Hand-scale Flip-TTA epistemic agreement (sigma = 0.20 * hand_sz, min 6 px)
         sig_flip = (0.20 * span).clamp(min=6.0)
         w_agree = torch.exp(-((w_fe / sig_flip) ** 2))
         w_valid = torch.where(w_c > 0.25, w_c.clamp(0.0, 1.0), torch.zeros_like(w_c)) * w_agree
 
         f_base = torch.where(f_c > 0.28, f_c.clamp(0.0, 1.0).square(), torch.zeros_like(f_c))
         f_agree = torch.exp(-((f_fe / sig_flip[:, None]) ** 2))
-        # Spatial cross-body guard: reject finger detections > 2.6 * hand_span away from wrist
-        f_dist = (f_xy - w_xy[:, None, :]).norm(dim=-1)
-        f_near = torch.where((w_valid > 0.15)[:, None], (f_dist < (2.6 * span[:, None])).float(), torch.ones_like(f_dist))
 
-        fw = f_base * f_agree * f_near * w_valid[:, None] * role20[None, :]
+        # 1. Soft anatomical span guard: smoothly attenuate fingers > 1.45x span, zero > 1.85x span
+        f_dist = (f_xy - w_xy[:, None, :]).norm(dim=-1)
+        excess = F.relu(f_dist / span[:, None] - 1.45)
+        f_near = torch.where(
+            (w_valid > 0.15)[:, None],
+            torch.where(f_dist < (1.85 * span[:, None]), torch.exp(-((excess / 0.28) ** 2)), torch.zeros_like(f_dist)),
+            torch.ones_like(f_dist),
+        )
+
+        # 2. Cross-hand swap guard: when both wrists are confident and separated (> 0.85 * span),
+        #    reject finger detections that jumped onto the OPPOSITE hand!
+        wrist_sep = (w_xy - opp_xy).norm(dim=-1)
+        opp_dist = (f_xy - opp_xy[:, None, :]).norm(dim=-1)
+        can_swap = (w_valid > 0.20) & (opp_c > 0.30) & (wrist_sep > 0.85 * span)
+        swapped = can_swap[:, None] & (opp_dist < 0.80 * f_dist) & (f_dist > 0.75 * span[:, None])
+        f_not_swapped = torch.where(swapped, torch.zeros_like(f_dist), torch.ones_like(f_dist))
+
+        # 3. 1-frame wrist-relative 2D teleport spike attenuation
+        f_temp_ok = torch.ones_like(f_dist)
+        if T >= 3:
+            f_rel = f_xy - w_xy[:, None, :]
+            mid_pred = 0.5 * (f_rel[:-2] + f_rel[2:])
+            spike = (f_rel[1:-1] - mid_pred).norm(dim=-1) / span[1:-1, None]
+            f_temp_ok[1:-1] = torch.exp(-(F.relu(spike - 0.42) / 0.25).square())
+
+        fw = f_base * f_agree * f_near * f_not_swapped * f_temp_ok * w_valid[:, None] * role20[None, :]
         hand_scales.append(span)
         finger_weights.append(fw)
         wrist_ok_list.append(w_valid)
@@ -222,7 +268,12 @@ def _keypoint_weights(
     # 63..69: olecranon, cubital fossa, acromion, neck
     role = torch.ones(70, device=device, dtype=torch.float32)
     role[0:5] = 0.55  # face
-    role[5:13] = 1.25  # torso + knees + elbows
+    role[5:9] = 1.25  # shoulders + elbows
+    # Sapiens2's 2D hip landmarks sit ~4-13 px higher (external waistband/iliac crest) than MHR's
+    # internal femoral-head joint (`l_upleg`/`r_upleg`); softer hip weight prevents pulling the
+    # pelvis upward relative to ankles and depth Z while keeping distant-person hip alignment stable.
+    role[9:11] = 0.40  # hips
+    role[11:13] = 1.25  # knees
     role[13:15] = 2.0  # ankles
     role[15:21] = 2.4  # big/small toes + heels (critical for foot articulation!)
     role[[41, 62]] = 2.4  # wrists (sharper wrist alignment for both arms and hands)
@@ -266,7 +317,8 @@ def _optimize_window(
     grot_euler_init = torch.from_numpy(sam_init["global_rot"].astype(np.float32)).to(dev)
     grot_mat_init = zyx_euler_to_rotmat(grot_euler_init)
     grot6d_init = rotmat_to_rot6d(grot_mat_init)
-    bpose_init = torch.from_numpy(sam_init["body_pose"].astype(np.float32)).to(dev)
+    bpose_np = despike_wrist_body_pose(sam_init["body_pose"].astype(np.float32))
+    bpose_init = torch.from_numpy(bpose_np).to(dev)
     hand_raw_np = sam_init["hand"].astype(np.float32)
     hand_valid_np = (
         np.asarray(sam_init["hand_valid"], dtype=bool)
@@ -289,7 +341,9 @@ def _optimize_window(
         camt_raw_np[:, 2] = gaussian_filter1d(camt_raw_np[:, 2], sigma=cfg.prior_denoise_s * fps, axis=0, mode="nearest")
     camt_init = torch.from_numpy(camt_raw_np).to(dev)
     z_med = float(np.median(camt_raw_np[:, 2])) if T > 0 else 4.0
-    z_lr_scale = float(np.clip(z_med / 4.5, 1.0, 2.0))
+    # Perspective step scaling: depth error scales linearly with camera distance Z (~16-20m outdoors)
+    z_lr_scale = float(np.clip(z_med / 4.5, 1.0, 4.0))
+    feet_visible = has_visible_feet(kp2d_mhr70)
 
     # Root-relative 3D keypoint & pose prior from SAM 3D Body.
     # CRITICAL: Denoise the raw single-frame SAM 3D Body prior over time (sigma ~ 1.6 frames)
@@ -303,7 +357,6 @@ def _optimize_window(
     k3d_rf_rel_np = interpolate_invalid_frames(
         k3d_raw[:, list(_R_FINGER_IDXS)] - k3d_raw[:, _R_WRIST_IDX : _R_WRIST_IDX + 1], hand_valid_np[:, 1]
     )
-    bpose_np = sam_init["body_pose"].astype(np.float32)
     hand_np = hand_clean_np
     if cfg.prior_denoise_s > 0.0 and T >= 5:
         from scipy.ndimage import gaussian_filter1d
@@ -527,6 +580,7 @@ def _optimize_window(
         visual_roll_conf=visual_roll_conf,
         scene_up_cam=scene_up_cam,
         scene_up_conf=scene_up_conf,
+        feet_visible=feet_visible,
     )
     contacts = classify_foot_contacts(
         lh_v,
@@ -541,6 +595,7 @@ def _optimize_window(
         shoe_flow_valid,
         fps=fps,
         R_w2c=R_w2c,
+        feet_visible=feet_visible,
     )
 
     # ---- STAGE B: Floor-Grounded, Slide-Aware & Ballistic Physics Refinement ----
@@ -617,8 +672,10 @@ def _optimize_window(
     shape_opt.requires_grad_(False)
     scale_opt.requires_grad_(False)
     bpose_trans_opt.requires_grad_(False)
+    # Skip Stage-B floor/contact optimization cleanly when feet are cropped out of frame
+    stage2_iters = cfg.iters_stage2 if feet_visible else 0
     pg2 = [
-        {"params": [camt_opt], "lr": 0.014 * z_lr_scale},
+        {"params": [camt_opt], "lr": 0.018 * z_lr_scale},
         {"params": [grot6d_opt], "lr": 0.014},
         {"params": [bpose_rot_opt], "lr": 0.016},
         {"params": [hand_opt], "lr": 0.008},
@@ -655,10 +712,10 @@ def _optimize_window(
     else:
         stat_flow_pair = torch.zeros((0, 2, 2), dtype=torch.float32, device=dev)
 
-    mid_iter = cfg.iters_stage2 // 2
-    for it in range(cfg.iters_stage2):
+    mid_iter = stage2_iters // 2
+    for it in range(stage2_iters):
         # Mid-stage floor & contact re-calibration once depth wobble has settled!
-        if it == mid_iter:
+        if it == mid_iter and stage2_iters >= 2:
             with torch.no_grad():
                 out_m, _, _ = eval_seq(need_verts=True)
                 vm = out_m["verts"]
@@ -672,6 +729,7 @@ def _optimize_window(
                     visual_roll_conf=visual_roll_conf,
                     scene_up_cam=scene_up_cam,
                     scene_up_conf=scene_up_conf,
+                    feet_visible=feet_visible,
                 )
                 contacts = classify_foot_contacts(
                     vm[:, mhr_model.left_heel_verts].cpu().numpy(),
@@ -686,6 +744,7 @@ def _optimize_window(
                     shoe_flow_valid,
                     fps=fps,
                     R_w2c=R_w2c,
+                    feet_visible=feet_visible,
                 )
                 (
                     up0, up_t, floor_d, part_c, planted_m, sliding_m, flight_m,
@@ -826,7 +885,7 @@ def _optimize_window(
 
         total = loss + l_pen + l_soft_g + l_ch + l_ground_xy + l_flight
         total.backward()
-        decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, cfg.iters_stage2)))
+        decay = 0.5 * (1.0 + np.cos(np.pi * it / max(1, stage2_iters)))
         for pg, blr in zip(opt2.param_groups, base_lrs2, strict=True):
             pg["lr"] = blr * (0.015 + 0.985 * decay)
         opt2.step()
@@ -1042,6 +1101,7 @@ def _optimize_window(
         visual_roll_conf=visual_roll_conf,
         scene_up_cam=scene_up_cam,
         scene_up_conf=scene_up_conf,
+        feet_visible=feet_visible,
     )
     contacts_final = classify_foot_contacts(
         lh_v,
@@ -1056,6 +1116,7 @@ def _optimize_window(
         shoe_flow_valid,
         fps=fps,
         R_w2c=R_w2c,
+        feet_visible=feet_visible,
     )
 
     opt_params = {
@@ -1238,6 +1299,7 @@ def optimize_sequence(
     rh_idx = mhr_model.right_heel_verts.cpu().numpy()
     rf_idx = mhr_model.right_fore_verts.cpu().numpy()
 
+    feet_visible_full = has_visible_feet(kp2d_mhr70)
     floor_final = calibrate_floor_and_gravity(
         verts_f[:, ls_idx],
         verts_f[:, rs_idx],
@@ -1247,6 +1309,7 @@ def optimize_sequence(
         visual_roll_conf=visual_roll_conf,
         scene_up_cam=scene_up_cam,
         scene_up_conf=scene_up_conf,
+        feet_visible=feet_visible_full,
     )
     contacts_final = classify_foot_contacts(
         verts_f[:, lh_idx],
@@ -1261,6 +1324,7 @@ def optimize_sequence(
         shoe_flow_valid,
         fps=fps,
         R_w2c=R_w2c,
+        feet_visible=feet_visible_full,
     )
 
     opt_params = {

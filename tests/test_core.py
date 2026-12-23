@@ -521,3 +521,193 @@ def test_hand_prior_interpolation_and_stage3_hand_weights():
     assert float(w_lf[1, 0]) < 1e-4  # 500 px flip swap is crushed to ~0
     assert float(w_lf[2, 4]) == 0.0  # cross-body outlier is zeroed
 
+
+def test_v12_anatomical_elbow_mapping_and_skel_pivot_flag():
+    """Verify extract_76_joints uses kps70[7,8] anatomical elbows by default and jcoords when use_skel_pivots=True."""
+    from mhr_mocap.mapping import SMPLX55_TO_MHR_POS_NAME, extract_76_joints
+
+    names = list(dict.fromkeys(SMPLX55_TO_MHR_POS_NAME))
+    jcoords = np.zeros((3, len(names), 3), dtype=np.float32)
+    kps70 = np.zeros((3, 70, 3), dtype=np.float32)
+    jcoords[:, names.index("l_lowarm")] = [0.20, 1.00, 0.00]
+    jcoords[:, names.index("r_lowarm")] = [-0.20, 1.00, 0.00]
+    kps70[:, 7] = [0.22, 1.01, 0.01]
+    kps70[:, 8] = [-0.22, 1.01, 0.01]
+
+    j76_anat = extract_76_joints(jcoords, kps70, names, use_skel_pivots=False)
+    j76_piv = extract_76_joints(jcoords, kps70, names, use_skel_pivots=True)
+    assert np.allclose(j76_anat[:, 18], kps70[:, 7])
+    assert np.allclose(j76_anat[:, 19], kps70[:, 8])
+    assert np.allclose(j76_piv[:, 18], jcoords[:, names.index("l_lowarm")])
+    assert np.allclose(j76_piv[:, 19], jcoords[:, names.index("r_lowarm")])
+
+
+def test_v12_floor_plane_3d_ransac_fusion():
+    """Verify 3D point-plane RANSAC recovers exact tilted floor even when surface normals have pitch bias."""
+    from mhr_mocap.scene_calib import _extract_floor_normal
+
+    H, W = 120, 160
+    pitch = np.radians(6.0)
+    up_true = np.array([0.0, -np.cos(pitch), -np.sin(pitch)], dtype=np.float64)
+    # Construct a wide outdoor floor cloud spanning Z in [3..15 m] (span_z > 8 m -> favors 3D RANSAC!)
+    ys, xs = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+    z = np.where(ys >= int(0.55 * H), 2.5 + 12.0 * (1.0 - (ys - 0.55 * H) / (0.45 * H)), 10.0)
+    x = (xs - W / 2.0) / 100.0 * z
+    # Plane: up_true . p = -1.5 => y = (-1.5 - up_true[2]*z) / up_true[1]
+    y = (-1.5 - up_true[2] * z) / up_true[1]
+    pts = np.stack([x, y, z], axis=-1).astype(np.float32)
+
+    # Inject a +3.5 deg pitch bias into the normal head (simulating MoGe-2 outdoor grass bias)
+    pitch_bad = np.radians(9.5)
+    up_bad = np.array([0.0, -np.cos(pitch_bad), -np.sin(pitch_bad)], dtype=np.float32)
+    nrm = np.broadcast_to(up_bad, (H, W, 3)).copy()
+    mask = np.ones((H, W), dtype=bool)
+
+    u_med_only, _ = _extract_floor_normal(nrm, mask, box=None, pts=None)
+    u_fused, c_fused = _extract_floor_normal(nrm, mask, box=None, pts=pts)
+    assert u_med_only is not None and u_fused is not None and c_fused > 0.5
+    err_med = float(np.degrees(np.arccos(np.clip(np.dot(u_med_only, up_true), -1.0, 1.0))))
+    err_fused = float(np.degrees(np.arccos(np.clip(np.dot(u_fused, up_true), -1.0, 1.0))))
+    assert err_med > 3.0
+    assert err_fused < 0.8, f"Expected 3D RANSAC fusion to cut biased normal error < 0.8 deg, got {err_fused:.2f}"
+
+
+def test_v12_wrist_despike_and_cross_hand_swap_rejection():
+    """Verify 1-2 frame wrist flip despiking and cross-hand swap + 1-frame finger teleport guards."""
+    from mhr_mocap.optimizer import (
+        _compute_hand_scales_and_weights,
+        despike_wrist_body_pose,
+    )
+
+    T = 12
+    bpose = np.zeros((T, 130), dtype=np.float32)
+    t_grid = np.linspace(0.0, 1.0, T)
+    bpose[:, 31] = 0.5 * t_grid  # smooth real twist
+    bpose_clean = bpose.copy()
+    # Inject 1-frame spike at t=3 and 2-frame Euler flip at t=7..8
+    bpose[3, 31] += 2.2
+    bpose[7, 41] -= 2.4
+    bpose[8, 41] -= 2.3
+    fixed = despike_wrist_body_pose(bpose, thresh_rad=0.65)
+    assert abs(float(fixed[3, 31] - bpose_clean[3, 31])) < 0.05
+    assert abs(float(fixed[7, 41])) < 0.05 and abs(float(fixed[8, 41])) < 0.05
+    assert np.allclose(fixed[10:, 31], bpose_clean[10:, 31])  # smooth real motion untouched!
+
+    # Cross-hand swap guard + 1-frame relative finger teleport spike
+    kp = torch.zeros((6, 70, 2), dtype=torch.float32)
+    conf = torch.full((6, 70), 0.9, dtype=torch.float32)
+    ferr = torch.full((6, 70), 1.5, dtype=torch.float32)
+    bbox_h = torch.full((6,), 1000.0, dtype=torch.float32)
+    # Left wrist at (700, 500), Right wrist at (520, 500) -> separated by 180 px (> 0.85 * 105 px span!)
+    kp[:, 62] = torch.tensor([700.0, 500.0])
+    kp[:, 41] = torch.tensor([520.0, 500.0])
+    kp[:, 42:62] = torch.tensor([700.0, 450.0])  # left fingers near left wrist
+    kp[:, 50] = torch.tensor([700.0, 400.0])     # left middle tip -> span = 100 px
+    kp[:, 21:41] = torch.tensor([520.0, 450.0])  # right fingers near right wrist
+    kp[:, 29] = torch.tensor([520.0, 400.0])
+    # Frame 2: left thumb tip (idx 42, local 0) swaps onto RIGHT wrist (520, 490) with LOW flip_err!
+    kp[2, 42] = torch.tensor([520.0, 490.0])
+    # Frame 4: left index tip (idx 46, local 4) has 1-frame 110 px teleport spike within span!
+    kp[4, 46] = torch.tensor([700.0, 340.0])
+
+    _, w_lf, _, _ = _compute_hand_scales_and_weights(kp, conf, ferr, bbox_h)
+    assert float(w_lf[2, 0]) == 0.0, "Cross-hand swap must be zeroed even when flip_err is small"
+    assert float(w_lf[4, 4]) < 0.05 * float(w_lf[1, 4]), "1-frame finger teleport spike must be strongly attenuated"
+
+
+def test_v12_cropped_leg_visibility_guard_and_moving_cam_flight_dolly():
+    """Verify cropped-leg clips skip hallucinated contacts and moving-cam flight preserves dolly velocity."""
+    from mhr_mocap.ground import has_visible_feet
+
+    T = 20
+    kp_upper = np.zeros((T, 70, 3), dtype=np.float32)
+    kp_upper[:, :13, 2] = 0.9  # face/torso/arms visible; feet (13..20) cropped (conf=0)
+    assert not has_visible_feet(kp_upper)
+
+    kp_full = kp_upper.copy()
+    kp_full[:, 13:21, 2] = 0.85
+    assert has_visible_feet(kp_full)
+
+    # Cropped-leg classify_foot_contacts returns zero contacts & zero flight
+    K = np.repeat(estimate_K(1280, 720)[None], T, axis=0)
+    z3 = np.zeros((T, 8, 3), dtype=np.float32)
+    k70 = np.zeros((T, 70, 3), dtype=np.float32)
+    cal = calibrate_floor_and_gravity(
+        z3, z3, k70, scene_up_cam=np.array([0.0, -1.0, 0.0], np.float32), scene_up_conf=0.9, feet_visible=False
+    )
+    assert np.allclose(cal.up_cam, [0.0, -1.0, 0.0], atol=1e-4)
+    ca = classify_foot_contacts(
+        z3, z3, z3, z3, kp_upper, k70, K, cal,
+        np.zeros((T - 1, 2, 2, 2), np.float32), np.zeros((T - 1, 2, 2), bool), fps=30.0, feet_visible=False,
+    )
+    assert not ca.foot_contact.any() and not ca.is_flight.any()
+
+    # Moving-cam dolly + airborne flight: camera moves +1.2 m/s X while dancer hops +1.2 m/s X
+    # -> dp_cam == 0 during flight, so ONLY camera-dolly compensation recovers true flight travel!
+    T2 = 40
+    fps2 = 30.0
+    v_cam_x = 1.2 / fps2  # camera moves +1.2 m/s in world +X
+    # Planted on [0..15) and [25..40) (dancer world X stays fixed on planted -> cam-frame X drifts -v_cam_x!)
+    # Flight on [15..25) (dancer moves +1.2 m/s X with camera -> cam-frame X stays constant!)
+    jc_cam = np.zeros((T2, 127, 3), dtype=np.float32)
+    cam_x = np.arange(T2, dtype=np.float32) * v_cam_x
+    dancer_x = np.zeros(T2, dtype=np.float32)
+    for t in range(15, 25):
+        dancer_x[t] = (t - 14) * v_cam_x
+    dancer_x[25:] = 10.0 * v_cam_x
+    # Note: world +X maps to camera +X (subject left = +X) when R0 = diag(1, -1, -1) -> wait: check _build_initial_c2w!
+    # Make R0 = diag(1, -1, -1) by placing l_hip at +X and r_hip at -X in camera frame!
+    jc_cam[:, 1, 0] = dancer_x - cam_x
+    jc_cam[:, 1, 2] = 4.0
+    jc_cam[:, 2] = jc_cam[:, 1] + np.array([0.1, 0.0, 0.0], np.float32)
+    jc_cam[:, 18] = jc_cam[:, 1] + np.array([-0.1, 0.0, 0.0], np.float32)
+    jc_cam[:, 75] = jc_cam[:, 1] + np.array([0.2, -0.5, 0.0], np.float32)
+    jc_cam[:, 39] = jc_cam[:, 1] + np.array([-0.2, -0.5, 0.0], np.float32)
+    verts = np.zeros((T2, 20, 3), dtype=np.float32)
+    verts[:, :10] = jc_cam[:, 1:2] + np.array([0.1, 0.9, 0.0], np.float32)
+    verts[:, 10:] = jc_cam[:, 1:2] + np.array([-0.1, 0.9, 0.0], np.float32)
+
+    is_fl = np.zeros(T2, dtype=bool)
+    is_fl[15:25] = True
+    fstate = np.where(is_fl[:, None], 0, 1).astype(np.uint8)
+    ca_mv = ContactAnalysis(
+        foot_contact=np.repeat((~is_fl)[:, None], 2, axis=1),
+        foot_state=np.repeat(fstate, 2, axis=1),
+        part_contact=np.broadcast_to((~is_fl)[:, None, None], (T2, 2, 2)).copy(),
+        part_height=np.zeros((T2, 2, 2), dtype=np.float32),
+        is_flight=is_fl,
+        shoe_flow_px=np.zeros((T2 - 1, 2, 2, 2), dtype=np.float32),
+        shoe_flow_valid=np.ones((T2 - 1, 2, 2), dtype=bool),
+        floor_hit=np.zeros((T2, 2, 3, 3), dtype=np.float32),
+        floor_vel_mps=np.zeros((T2 - 1, 2, 2, 3), dtype=np.float32),
+        static_conf_logits=np.zeros((T2, 6), dtype=np.float32),
+    )
+    cal_mv = FloorCalibration(up_cam=np.array([0.0, -1.0, 0.0], np.float32), floor_d=-0.9, plane_residual_m=0.0, depth_span_m=0.0)
+    R_id = np.repeat(np.eye(3, dtype=np.float32)[None], T2, axis=0)
+    wxf = compute_world_transform(
+        jc_cam, verts, np.arange(10), np.arange(10, 20), cal_mv, ca_mv, static_cam=False, R_w2c=R_id, fps=fps2
+    )
+    pel_w = np.einsum("tij,tj->ti", wxf.R_c2w, jc_cam[:, 1]) + wxf.t_c2w
+    # Expected total X travel = 10 * v_cam_x = 0.40 m (without v_cam_est it would be ~0.0 m!)
+    travel_x = float(abs(pel_w[-1, 0] - pel_w[0, 0]))
+    assert travel_x > 0.30, f"Moving-cam flight dolly compensation failed: travel_x={travel_x:.3f}m (expected ~0.40m)"
+
+
+def test_v12_preserve_cublas_workspace_guard(monkeypatch):
+    """Verify tracker's _preserve_cublas_workspace restores CUBLAS_WORKSPACE_CONFIG after mutation."""
+    import os
+
+    from mhr_mocap.tracker import _preserve_cublas_workspace
+
+    monkeypatch.delenv("CUBLAS_WORKSPACE_CONFIG", raising=False)
+    with _preserve_cublas_workspace():
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    assert "CUBLAS_WORKSPACE_CONFIG" not in os.environ
+
+    monkeypatch.setenv("CUBLAS_WORKSPACE_CONFIG", ":16:8")
+    with _preserve_cublas_workspace():
+        os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+    assert os.environ["CUBLAS_WORKSPACE_CONFIG"] == ":16:8"
+
+
+
