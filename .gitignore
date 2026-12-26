@@ -17,10 +17,10 @@ htmlcov/
 .coverage
 
 # Model weights, caches, and runtime outputs
-checkpoints/
-models/
-outputs/
-jobs/
+/checkpoints/
+/models/
+/outputs/
+/jobs/
 *.ckpt
 *.safetensors
 *.onnx

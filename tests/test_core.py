@@ -1111,6 +1111,34 @@ def test_gpu_vram_gb_override_and_cpu_behavior(monkeypatch):
     assert gpu_vram_gb("cpu") is None
 
 
+def test_vendored_moge2_import_and_opencv_lsd_roll():
+    """Verify vendored MoGe-2 package imports cleanly and LSD roll estimation works across OpenCV 4 & 5."""
+    import sys
+
+    import cv2
+
+    from mhr_mocap.camera import estimate_visual_roll_from_verticals
+    from mhr_mocap.scene_calib import _MOGE_PKG
+
+    if str(_MOGE_PKG) not in sys.path:
+        sys.path.insert(0, str(_MOGE_PKG))
+    from moge.model.v2 import MoGeModel
+
+    assert MoGeModel is not None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+        img = np.full((240, 320, 3), 240, dtype=np.uint8)
+        for x in range(20, 300, 20):
+            cv2.line(img, (x, 10), (x, 230), (20, 20, 20), 2)
+        for i in range(4):
+            cv2.imwrite(str(td / f"{i:06d}.jpg"), img)
+        boxes = np.broadcast_to(np.array([140.0, 60.0, 180.0, 200.0], dtype=np.float32), (4, 4)).copy()
+        roll, conf = estimate_visual_roll_from_verticals(td, boxes, num_samples=4)
+        assert roll is not None and abs(roll) < 0.05 and conf > 0.3
+
+
+
 
 
 

@@ -84,10 +84,10 @@ def estimate_visual_roll_from_verticals(
             pad = 0.12 * max(x2 - x1, y2 - y1)
             padded_boxes.append((max(0, int(x1 - pad)), max(0, int(y1 - pad)), min(W, int(x2 + pad)), min(H, int(y2 + pad))))
         lines = lsd.detect(gray)[0]
-        if lines is None:
+        if lines is None or len(lines) == 0:
             continue
         min_len = 0.05 * max(H, W)
-        for seg in lines[:, 0]:
+        for seg in np.asarray(lines, dtype=np.float32).reshape(-1, 4):
             ax, ay, bx, by = seg
             cx, cy = 0.5 * (ax + bx), 0.5 * (ay + by)
             if any(mx1 <= cx <= mx2 and my1 <= cy <= my2 for mx1, my1, mx2, my2 in padded_boxes):
