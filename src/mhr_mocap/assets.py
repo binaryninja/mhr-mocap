@@ -48,6 +48,25 @@ def gpu_vram_gb(device: str | object = "cuda") -> float | None:
     return float(usable_b) / float(1024**3)
 
 
+def has_native_bf16(device: str | object = "cuda") -> bool:
+    """Return True only when `device` is a CUDA GPU with native hardware BF16 (SM >= 8.0).
+
+    PyTorch's `torch.cuda.is_bf16_supported()` defaults to `including_emulation=True`, which
+    returns True on Turing (SM 7.5: RTX 2060/2080 Ti) and silently runs software-emulated BF16
+    5-20x slower than native FP16 Tensor Cores.
+    """
+    try:
+        import torch
+    except ImportError:
+        return False
+    dev = device if isinstance(device, torch.device) else torch.device(str(device))
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    major, _ = torch.cuda.get_device_capability(idx)
+    return major >= 8
+
+
 def resolve_checkpoint_dir(root: Path | str | None = None) -> Path:
     if root is not None:
         return Path(root).expanduser().resolve()

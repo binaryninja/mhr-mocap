@@ -16,7 +16,7 @@ import torch
 from torchvision.transforms import ToTensor
 from tqdm import tqdm
 
-from mhr_mocap.assets import gpu_vram_gb, resolve_sam3db_repo
+from mhr_mocap.assets import gpu_vram_gb, has_native_bf16, resolve_sam3db_repo
 from mhr_mocap.video import frame_paths
 
 _EXPECTED_MISSING = re.compile(
@@ -90,11 +90,29 @@ class BatchedSAM3DBody:
             from sam_3d_body.utils import recursive_to
 
             ckpt_dir = Path(checkpoint_dir)
-            model, cfg = sam_3d_body.load_sam_3d_body(
-                str(ckpt_dir / "model.ckpt"),
-                device="cpu",
-                mhr_path=str(ckpt_dir / "assets" / "mhr_model.pt"),
-            )
+            dev_obj = torch.device(str(device))
+            use_turing_fp16 = dev_obj.type == "cuda" and torch.cuda.is_available() and not has_native_bf16(dev_obj)
+            if use_turing_fp16:
+                from sam_3d_body.models.meta_arch import SAM3DBody
+                from sam_3d_body.utils.checkpoint import load_state_dict as sam_load_sd
+                from sam_3d_body.utils.config import get_config
+
+                cfg = get_config(str(ckpt_dir / "model_config.yaml"))
+                cfg.defrost()
+                cfg.MODEL.MHR_HEAD.MHR_MODEL_PATH = str(ckpt_dir / "assets" / "mhr_model.pt")
+                if cfg.TRAIN.get("USE_FP16", False) and cfg.TRAIN.get("FP16_TYPE", "float16") == "bfloat16":
+                    cfg.TRAIN.FP16_TYPE = "float16"
+                cfg.freeze()
+                model = SAM3DBody(cfg)
+                ckpt_obj = torch.load(str(ckpt_dir / "model.ckpt"), map_location="cpu", weights_only=False)
+                sam_load_sd(model, ckpt_obj.get("state_dict", ckpt_obj), strict=False)
+                del ckpt_obj
+            else:
+                model, cfg = sam_3d_body.load_sam_3d_body(
+                    str(ckpt_dir / "model.ckpt"),
+                    device="cpu",
+                    mhr_path=str(ckpt_dir / "assets" / "mhr_model.pt"),
+                )
             # Deduplicate identical frozen MHR sub-module shared by body and hand heads (~662 MiB VRAM saved).
             if (
                 hasattr(model, "head_pose")

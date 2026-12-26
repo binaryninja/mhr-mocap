@@ -1110,6 +1110,10 @@ def test_gpu_vram_gb_override_and_cpu_behavior(monkeypatch):
     monkeypatch.setenv("MHR_MOCAP_VRAM_GB", "not-a-number")
     assert gpu_vram_gb("cpu") is None
 
+    from mhr_mocap.assets import has_native_bf16
+
+    assert has_native_bf16("cpu") is False
+
 
 def test_vendored_moge2_import_and_opencv_lsd_roll():
     """Verify vendored MoGe-2 package imports cleanly and LSD roll estimation works across OpenCV 4 & 5."""

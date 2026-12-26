@@ -28,7 +28,7 @@ import torch
 from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.optimize import linear_sum_assignment
 
-from mhr_mocap.assets import gpu_vram_gb
+from mhr_mocap.assets import gpu_vram_gb, has_native_bf16
 from mhr_mocap.video import frame_paths, read_frame_bgr
 
 log = logging.getLogger("mhr_mocap.tracker")
@@ -852,7 +852,7 @@ class PersonTracker:
 
         if self.backend == "torchvision":
             use_cuda = self.device.startswith("cuda") and torch.cuda.is_available()
-            amp_dtype = torch.bfloat16 if (use_cuda and torch.cuda.is_bf16_supported()) else torch.float16
+            amp_dtype = torch.bfloat16 if (use_cuda and has_native_bf16(self.device)) else torch.float16
             with torch.inference_mode():
                 for s in range(0, T, self.batch_size):
                     e = min(T, s + self.batch_size)
