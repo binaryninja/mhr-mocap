@@ -147,11 +147,24 @@ Evaluated across all **42 hand keypoints** (2 wrists + 40 finger joints) using 1
 - **Real Handheld Moving-Camera Video** (300 f @ 60 fps, `static_cam=False`):
   - Auto-calibrated `f = 26.66 mm` (`scene_up_conf = 0.856`), floor plane residual `15.26 mm` (vs `25.04 mm` before gravity-anchored VO), contact recall `[69.7%, 69.7%]`.
 
+### 6. GPU Runtime & Peak VRAM Scaling (64-Frame 960×720 Clip, Cold Uncached, `--static-cam --no-render`)
+
+Measured end-to-end across Blackwell (SM 12.0) and Turing (SM 7.5, native FP16 Tensor Cores) on the same 64-frame dance clip (`running_man_source.mp4`, 24 fps, including BVH + AMASS export):
+
+| Hardware / Budget | Mode | Wall Time (s ↓) | Peak Alloc / Reserved VRAM | Body-21 Reproj (px ↓) | Floor Res (mm ↓) |
+|---|---|---:|---:|---:|---:|
+| **RTX 5090** (32 GB, SM 12.0) | `fast` / `balanced` / `accurate` | **28.2** / **32.8** / **48.1** | 3.65–3.76 / 4.34–4.44 GiB | 3.26 / 3.20 / 3.16 | 2.83 / 1.87 / 1.67 |
+| **RTX 2080 Ti** (11 GB, SM 7.5, shared w/ Blender) | `fast` / `balanced` / `accurate` | **52.8** / **94.7** / **139.0** | 3.07–3.20 / 3.33–3.55 GiB | 3.26 / 3.18 / 3.13 | 2.76 / 2.07 / 1.92 |
+| **RTX 2080 Ti** (11 GB, SM 7.5, Proxmox host) | `fast` / `balanced` / `accurate` | **72.9** / **115.2** / **170.3** | 3.07–3.20 / 3.33–3.55 GiB | 3.26 / 3.18 / 3.13 | 2.93 / 1.78 / 1.80 |
+| **Turing SM 7.5 @ 5.5 GiB hard cap** *(RTX 2060 6 GB VRAM budget)* | `fast` / `balanced` / `accurate` | **76.7** / **141.6** / **212.7** | **3.07–3.20 / 3.33–3.55 GiB** | 3.26 / 3.19 / 3.12 | 2.96 / 1.96 / 2.00 |
+
+*(Automatic VRAM adaptation scales batch sizes, sequential Flip-TTA, MoGe-2 resolution level, and optimizer chunk size based on available free VRAM; pre-Ampere GPUs automatically use native FP16 Tensor Cores instead of software-emulated BF16. Override detected VRAM with `MHR_MOCAP_VRAM_GB` if sharing a GPU.)*
+
 ### Known Drawbacks & Limitations
 
 - **Slightly higher ankle MPJPE (+2–6 mm vs raw SAM 3D Body) on COCO/Vicon marker benchmarks:** On AIST++, `mhr-mocap` v1.2 ankle MPJPE improved to `88.2 mm (knownK) / 92.0 mm (autoK)` vs `86.1 mm` raw (`82.0 mm` smoothed); on ASPset-510 combined, `88.2–89.5 mm` vs `81.8 mm` raw. This stems from remaining convention differences between Sapiens2's 2D ankle/foot keypoints and optical mocap markers.
 - **Per-clip edge cases vs GT-calibrated baselines & `autoK` focal-length underestimation:** On individual low-travel clips (e.g., AIST++ `gLO` Lock `W-MPJPE₁₀₀`: `64.5 / 70.9 mm` vs `SAM3DB_Smooth` `58.8 mm` given GT `K+R`), a baseline given exact GT camera matrices can edge out `mhr-mocap`. Zero-shot MoGe-2 `autoK` also underestimates focal length by ~10–25% on some studio/telephoto lenses (e.g., `25.7–31.4 mm` GT vs `20.7–27.6 mm` auto on AIST++), costing `+2–4 mm` on AIST++ and `+16 mm` on distant ASPset-510 `W-MPJPE₁₀₀` vs passing `--f-mm` (while still dramatically outperforming a fixed 43 mm default).
-- **Offline GPU pipeline — not real-time streaming:** Requires an NVIDIA CUDA GPU (`>= 12 GB VRAM` recommended). On an RTX 5090, a cold uncached 60-frame single-person `accurate` run takes `~39–48 s`; multi-person perception runtime scales roughly linearly with the number of active person-frames (models load once and skip inactive frames).
+- **Offline GPU pipeline — not real-time streaming:** Requires an NVIDIA CUDA GPU (`>= 6 GB VRAM`, Turing SM 7.5+ through Blackwell; `>= 12 GB` recommended for larger batch throughput). Peak VRAM is **3.20 GiB allocated / 3.55 GiB reserved** in `accurate` mode thanks to streaming FP16 Sapiens2 loading, deduplicated MHR weights, and VRAM-adaptive batching. Multi-person perception runtime scales roughly linearly with active person-frames (models load once and skip inactive frames).
 - **Multi-person close contact & hard scene cuts:** Multi-person capture assumes a continuous camera shot (not edited compilation reels with hard scene cuts). Differentiable 16-sphere inter-person collision avoidance prevents torso/limb penetration during monocular depth ambiguities, but fine-grained physical hand-holding / grappling mesh contact is not modeled.
 - **Flat-floor assumption & moving-camera translation drift on long dollies/aerials:** Floor calibration assumes a single locally planar ground surface (not stairs or uneven terrain). In moving-camera mode (without `-s`), gravity-anchored VO removes rotation/horizon drift (`4.10° → 0.34°`), and v1.2 compensates grounded-inferred dolly velocity across airborne hops (`W-MPJPE₁₀₀` `94.1 → 81.0 mm`, `1.835 vs 1.856 m` travel), but sustained camera dollies with zero grounded footsteps still lack metric scene SLAM.
 - **Kinematic SMPL-X mapping (not native SMPL-X mesh fitting):** Optimization runs directly on Meta MHR; exported `smplx_*` / BVH / AMASS files map MHR joint rotations onto the 55-joint skeleton with zeroed SMPL-X `betas` (native MHR shape/pose parameters are saved separately under `mhr_*`).
@@ -164,7 +177,7 @@ Evaluated across all **42 hand keypoints** (2 wrists + 40 finger joints) using 1
 ## Installation
 
 ### Requirements
-- Linux with NVIDIA CUDA GPU (`>= 12 GB VRAM` recommended; tested on RTX 5090, CUDA 12.8 + PyTorch 2.8)
+- Linux with NVIDIA CUDA GPU (`>= 6 GB VRAM`, Turing SM 7.5+ through Blackwell; tested on RTX 5090, RTX 2080 Ti 11 GB, and Turing SM 7.5 with a hard 5.5 GiB VRAM cap for 6 GB RTX 2060 class GPUs; CUDA 12.8 + PyTorch 2.8)
 - Python `3.11` or `3.12`
 - `ffmpeg` and `ffprobe` on `PATH`
 
