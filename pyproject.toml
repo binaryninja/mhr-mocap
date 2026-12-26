@@ -52,6 +52,7 @@ dependencies = [
     "timm>=0.9.12",
     "yacs>=0.1.8",
     "omegaconf>=2.3.0",
+    "pytorch-lightning>=2.2",
     "iopath>=0.1.10",
     "braceexpand>=0.1.7",
     "accelerate>=1.0",
