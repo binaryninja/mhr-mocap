@@ -24,8 +24,8 @@ jobs:
       - name: Install CPU test & server dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install numpy scipy opencv-python-headless fastapi uvicorn pydantic python-multipart httpx pytest ruff build twine
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install numpy scipy opencv-python-headless safetensors tqdm fastapi uvicorn pydantic python-multipart httpx pytest ruff build twine
           python -m pip install --no-deps -e .
 
       - name: Lint with ruff
