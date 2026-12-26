@@ -183,6 +183,7 @@ def test_signed_hmac_webhooks_for_completion_and_failure(tmp_path: Path):
             assets=Assets(root=tmp_path / "ckpts", sam3db_repo=tmp_path / "no_repo"),
             runner=_make_fake_runner(fail_on_stem="broken"),
             allow_local_paths=True,
+            allow_private_urls=True,
         )
         ok_vid = tmp_path / "good_clip.mp4"
         bad_vid = tmp_path / "broken_clip.mp4"
@@ -318,4 +319,63 @@ def test_server_multi_person_options_and_nested_artifact_streaming(tmp_path: Pat
         # Reject non-person subfolder and nested path traversal
         assert client.get(f"/v1/jobs/{job_id}/artifacts/cache/tracks.json").status_code == 400
         assert client.get(f"/v1/jobs/{job_id}/artifacts/person_00/..%2F..%2Fjobs.db").status_code in (400, 404)
+
+
+def test_ssrf_protection_time_validation_and_atomic_state_transitions(tmp_path: Path):
+    """Verify SSRF blocking on private/loopback/IMDS URLs, start<end validation, and atomic claim/cancel."""
+    import pytest
+
+    app = create_app(
+        work_dir=tmp_path / "ssrf_jobs",
+        assets=Assets(root=tmp_path / "ckpts", sam3db_repo=tmp_path / "no_repo"),
+        runner=_make_fake_runner(),
+        allow_local_paths=True,
+        allow_private_urls=False,
+    )
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"MP4")
+
+    with TestClient(app) as client:
+        # Block loopback & cloud metadata video_url
+        assert client.post("/v1/jobs", json={"video_url": "http://127.0.0.1:8080/a.mp4"}).status_code == 400
+        assert client.post("/v1/jobs", json={"video_url": "http://169.254.169.254/latest/meta-data/"}).status_code == 400
+        assert client.post("/v1/jobs", json={"video_url": "http://10.0.0.5/internal.mp4"}).status_code == 400
+
+        # Block private/loopback webhook_url on both JSON and multipart upload endpoints
+        assert (
+            client.post("/v1/jobs", json={"video_path": str(vid), "webhook_url": "http://127.0.0.1:9999/hook"}).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/v1/jobs/upload",
+                files={"file": ("clip.mp4", b"MP4", "video/mp4")},
+                data={"webhook_url": "http://192.168.1.10/hook"},
+            ).status_code
+            == 400
+        )
+
+        # Reject invalid time window end <= start at submission
+        assert (
+            client.post(
+                "/v1/jobs",
+                json={"video_path": str(vid), "options": {"start": 10.0, "end": 5.0}},
+            ).status_code
+            == 422
+        )
+
+    # Atomic claim_queued vs cancel_if_queued mutual exclusion & column allowlist
+    store = JobStore(tmp_path / "atomic.db")
+    store.create("j_claim", vid, tmp_path / "o1", {})
+    assert store.claim_queued("j_claim") is True
+    assert store.claim_queued("j_claim") is False
+    assert store.cancel_if_queued("j_claim") is False
+
+    store.create("j_cancel", vid, tmp_path / "o2", {})
+    assert store.cancel_if_queued("j_cancel") is True
+    assert store.claim_queued("j_cancel") is False
+
+    with pytest.raises(ValueError, match="Invalid job column"):
+        store.update("j_cancel", bad_col="x")
+    store.close()
 

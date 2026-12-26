@@ -3,7 +3,9 @@ FROM nvidia/cuda:12.8.0-devel-ubuntu22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG PYTHON_VERSION=3.12
-ARG INSTALL_NVDIFFRAST=1
+# Opt-in only: nvdiffrast uses the NVIDIA Source Code License (Non-Commercial).
+# Pass --build-arg INSTALL_NVDIFFRAST=1 only for non-commercial mesh video rendering.
+ARG INSTALL_NVDIFFRAST=0
 ARG SAPIENS2_COMMIT=7e5bae88456ac418ff0e58e74106c9fe192055d4
 ARG TORCH_CUDA_ARCH_LIST="8.0;8.6;8.9;9.0;12.0+PTX"
 

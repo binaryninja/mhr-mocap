@@ -49,9 +49,9 @@ def test_cli_subcommands_and_time_parsing():
     a_doc = p.parse_args(["doctor", "--json"])
     assert a_doc.command == "doctor" and a_doc.as_json is True
 
-    a_srv = p.parse_args(["serve", "--host", "127.0.0.1", "--port", "9000", "--allow-local-paths"])
+    a_srv = p.parse_args(["serve", "--host", "127.0.0.1", "--port", "9000", "--allow-local-paths", "--allow-private-urls"])
     assert a_srv.command == "serve"
-    assert a_srv.port == 9000 and a_srv.allow_local_paths is True
+    assert a_srv.port == 9000 and a_srv.allow_local_paths is True and a_srv.allow_private_urls is True
 
     a_cui = p.parse_args(["comfyui", "outputs/duet", "--width", "512", "--height", "896", "--passes", "scail2_drive", "scail2_mask"])
     assert a_cui.command == "comfyui"

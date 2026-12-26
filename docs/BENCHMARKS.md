@@ -14,12 +14,14 @@ All 3D GT metrics below are computed by [`benchmarks/metrics3d.py`](../benchmark
 
 - **MPJPE (mm):** Pelvis-aligned mean per-joint position error.
 - **PA-MPJPE (mm):** Procrustes-aligned (scale + rotation + translation) MPJPE.
-- **W-MPJPE₁₀₀ (mm):** World-space MPJPE over 100-frame sliding windows aligned by the first 2 frames' position and yaw (`WHAM` / `GVHMR` protocol).
-- **WA-MPJPE₁₀₀ (mm):** World-space MPJPE over 100-frame windows aligned by full-window rigid alignment.
-- **RTE (mm / %):** Root Trajectory Error over each clip (absolute mm and % of total travel distance).
+- **W-MPJPE₁₀₀ (mm):** World-space MPJPE over non-overlapping 100-frame chunks (skipping tail chunks `< 10` frames), aligned per chunk by rigid SE(3) Procrustes alignment on the first 2 frames (`WHAM` / `GVHMR` protocol).
+- **WA-MPJPE₁₀₀ (mm):** World-space MPJPE over non-overlapping 100-frame chunks aligned by one rigid SE(3) transform over the entire chunk.
+- **RTE (mm / %):** Root Trajectory Error over each clip after full-sequence rigid SE(3) root alignment (absolute mm and % of total GT root path length, clamped at `>= 0.5 m`).
 - **World Y Std (mm):** Standard deviation of world vertical root error.
-- **World ACC (m/s²):** World-space joint acceleration error against GT.
+- **World ACC (m/s²):** World-space joint acceleration error against GT after full-sequence rigid SE(3) alignment.
 - **Floor Tilt (°):** Angular error between estimated floor/gravity normal and ground-truth world up vector.
+
+> **Benchmark scope & aggregation notes:** All JSON numbers below were recorded on **`v1.2.0`** (single-person pipeline). AIST++ (10-clip subset) and ASPset-510 (24-clip subset) report **frame-weighted means** on static-camera 3D GT against raw/smoothed SAM 3D Body. Real Dance (6 clips) and Expressive Hands (6 clips) report **unweighted clip means** on held-out 2D `RTMW-x` keypoints + optical flow (not 3D GT). Head-to-head 3D GT comparisons against moving-camera / whole-body methods (`GVHMR`, `WHAM`, `PromptHMR`, `ExMR`) on `EMDB`/`RICH`/`MOYO`/`ARCTIC` and multi-person 3D GT datasets are not yet included.
 
 ---
 
@@ -32,8 +34,8 @@ Stratified 10-genre subset of official `splits/pose_test.txt` (1 sequence per ge
 
 | Method | MPJPE₁₇ (mm ↓) | PA-MPJPE₁₇ (mm ↓) | Body-12 PA (mm ↓) | Ankles (mm ↓) | Wrists (mm ↓) | Local ACC (m/s² ↓) | W-MPJPE₁₀₀ (mm ↓) | WA-MPJPE₁₀₀ (mm ↓) | RTE (mm / % ↓) | World Y Std (mm ↓) | World ACC (m/s² ↓) | Tilt (° ↓) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SAM3DB_Raw` *(GT K + R)* | 79.34 | 33.94 | 40.15 | 86.06 | 93.65 | 17.29 | 123.19 | 84.72 | 66.63 / 2.40% | 14.14 | 31.41 | *(GT)* |
-| `SAM3DB_Smooth` *(GT K + R)* | 77.73 | 32.83 | 38.74 | **82.04** | 90.46 | 6.79 | 113.86 | 80.05 | 62.68 / 2.26% | 12.63 | 9.41 | *(GT)* |
+| `SAM3DB_Raw` *(GT K + R)* | 79.35 | 33.94 | 40.15 | 86.06 | 93.65 | 17.28 | 123.19 | 84.72 | 66.62 / 2.40% | 14.14 | 31.41 | *(GT)* |
+| `SAM3DB_Smooth` *(GT K + R)* | 77.74 | 32.83 | 38.75 | **82.05** | 90.46 | 6.79 | 113.86 | 80.05 | 62.67 / 2.26% | 12.63 | 9.41 | *(GT)* |
 | `mhr-mocap` v1.1 (`autoK`) | 78.06 | 32.42 | 37.48 | 94.14 | 90.83 | 6.11 | 86.42 | 69.05 | 42.96 / 1.49% | **9.46** | 5.49 | 0.97° |
 | `mhr-mocap` v1.1 (`knownK`) | 75.85 | 32.11 | 37.00 | 90.57 | **87.03** | 6.10 | 84.29 | 68.18 | 48.71 / 1.65% | 9.63 | 5.48 | 0.92° |
 | **`mhr-mocap` v1.2 (`autoK`)** | 77.65 | 31.59 | 36.54 | 91.97 | 90.80 | 6.07 | 84.59 *(-31.3%)* | 67.79 | **41.78 / 1.44%** | 10.23 | **5.41** *(5.8×)* | 0.85° |
@@ -97,7 +99,9 @@ Evaluated with an **independent held-out 2D pose detector (RTMW-x)** and dense o
 | `Shuffle47_07_spin` (120) | 15.85 → **10.62** | 16.23 → **9.05** | 19.16 → **13.14** | 19.04 → **13.99** | 15.37 → **3.43** | 0.755 → **0.662** | 14.70 → **13.89** | 303.0 → **287.7** | 1.26 → **1.26** |
 | `trend_aeroplane` (471) | 16.05 → **8.28** | 15.22 → **8.21** | 22.12 → **11.64** | 15.58 → **7.15** | 16.54 → **3.53** | 0.094 → **0.089** | 6.64 → **6.40** | 113.7 → **108.0** | 2.97 → **0.64** |
 | `trend_huss_huss_huss` (324) | 13.48 → **7.72** | 14.72 → **7.62** | 19.86 → **11.20** | 12.04 → **5.73** | 6.79 → **2.61** | 0.087 → **0.081** | 8.69 → **8.33** | 160.7 → **144.6** | 2.71 → **0.58** |
-| **6-Clip Mean** | **14.70 → 8.58 (-42%)** | **15.30 → 8.26 (-46%)** | **19.64 → 11.17 (-43%)** | **15.35 → 9.08 (-41%)** | **11.98 → 4.27 (-64%)** | **0.511 → 0.439 (-14%)** | **11.01 → 10.52 (-4%)** | **214.1 → 196.8 (-8%)** | **1.88 → 0.90 (-52%)** |
+| **6-Clip Mean** *(unweighted)* | **14.70 → 8.58 (-42%)** | **15.30 → 8.26 (-46%)** | **19.64 → 11.17 (-43%)** | **15.35 → 9.08 (-41%)** | **11.98 → 4.27 (-64%)** | **0.511 → 0.439 (-14%)** | **11.01 → 10.52 (-4%)** | **214.1 → 196.8 (-8%)** | **1.88 → 0.90 (-52%)** |
+
+*Additional diagnostics preserved in `real_dance_results.json`:* `bone_len_std_mm` is `2.51–3.62 mm` for `mhr-mocap` vs `0.16–0.22 mm` for ExMR (driven by anatomical surface-regressed elbow landmarks `kps70[:, 7:9]` and MHR pose-dependent correctives; exported BVH uses rigid skeletal offsets with `< 0.5 mm` FK error). `floor_pen_mm` is `0.00 mm` for both methods across all 6 clips.
 
 ---
 
@@ -113,6 +117,8 @@ Raw JSON: [`benchmarks/moving_cam_synth_results.json`](../benchmarks/moving_cam_
 | v4 (+ MoGe-2 gravity-anchored VO) | 172.70 | 140.94 | 186.24 / 8.80% | 26.89 | 0.33° | 242.0 | 1.35 |
 | v5 (`mhr-mocap` v1.0/v1.1: + slide-flow & ballistic world integration) | 94.13 | 56.30 | 65.37 / 3.09% | 26.78 | **0.32°** | 242.6 | 1.69 |
 | **`mhr-mocap` v1.2 (+ grounded-inferred dolly velocity across flight)** | **80.95 (-76%)** | **54.33 (-70%)** | **60.33 / 2.85% (3.4×)** | **24.79 (-80%)** | 0.34° *(12×)* | **244.0** | **1.835** |
+
+*(Note: `moving_cam_synth_results.json` preserves the `v1.2` result, including `world_acc_err_mps2 = 35.34 m/s²`; earlier `v3/v4/v5` rows are historical progression numbers.)*
 
 ### Real Handheld Moving-Camera Video (300 Frames @ 60 fps)
 

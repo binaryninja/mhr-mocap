@@ -249,7 +249,14 @@ class _ComfyPassRenderer:
     """Single-pass GPU nvdiffrast renderer for SCAIL-2 drive, exact pure-RGB mask, depth, and normal."""
 
     def __init__(self, width: int, height: int, K: np.ndarray, faces: torch.Tensor, device: str = "cuda"):
-        import nvdiffrast.torch as dr
+        try:
+            import nvdiffrast.torch as dr
+        except ImportError as exc:
+            raise ImportError(
+                "GPU mesh passes (scail2_drive, scail2_mask, depth, normal, person_masks) require `nvdiffrast`. "
+                "Install it with `pip install --no-build-isolation git+https://github.com/NVlabs/nvdiffrast.git` "
+                "(NVIDIA Source Code License, non-commercial), or pass `--passes openpose` for CPU-only OpenPose."
+            ) from exc
 
         self.dr = dr
         self.width, self.height = width, height
@@ -372,6 +379,7 @@ def _load_scene_from_run_dir(
     run_dir: Path,
     assets: Assets,
     device: str = "cuda",
+    need_verts: bool = True,
 ) -> dict:
     """Re-evaluate MHR camera-space vertices & keypoints directly from a completed `mhr-mocap` output dir."""
     run_dir = Path(run_dir).expanduser().resolve()
@@ -422,14 +430,16 @@ def _load_scene_from_run_dir(
                     sc_t,
                     sh_t,
                     cam_t=torch.from_numpy(d["mhr_cam_t"][s:e].astype(np.float32)).to(device),
-                    apply_correctives=True,
+                    apply_correctives=need_verts,
                     camera_frame=True,
-                    return_verts=True,
+                    return_verts=need_verts,
                     return_jrots=False,
                 )
-                v_chunks.append(out["verts"].cpu().numpy().astype(np.float32))
+                if need_verts:
+                    v_chunks.append(out["verts"].cpu().numpy().astype(np.float32))
                 k_chunks.append(out["kps70"].cpu().numpy().astype(np.float32))
-            verts_cam_list.append(np.concatenate(v_chunks, axis=0))
+            if need_verts:
+                verts_cam_list.append(np.concatenate(v_chunks, axis=0))
             kps70_cam_list.append(np.concatenate(k_chunks, axis=0))
 
     faces = mhr.faces.detach().cpu()
@@ -468,7 +478,9 @@ def export_comfyui_passes(
     out_dir.mkdir(parents=True, exist_ok=True)
     assets = assets or Assets()
 
-    scene = _load_scene_from_run_dir(run_path, assets=assets, device=device)
+    pass_set = set(passes)
+    need_gpu = bool(pass_set & {"scail2_drive", "scail2_mask", "depth", "normal", "person_masks"})
+    scene = _load_scene_from_run_dir(run_path, assets=assets, device=device, need_verts=need_gpu)
     stem = scene["stem"]
     src_w, src_h, fps = scene["src_w"], scene["src_h"], scene["fps"]
     dst_w, dst_h = compute_target_resolution(src_w, src_h, width=width, height=height, short_side=short_side, multiple=32)
@@ -476,23 +488,24 @@ def export_comfyui_passes(
 
     # Order people consistently with ComfyUI `SCAIL2ColoredMask` (`left_to_right` by default!)
     order = sort_people_for_scail2(scene["boxes_list"], scene["valid_masks"], sort_by=sort_by)
-    verts_ordered = [scene["verts_cam_list"][i] for i in order]
+    verts_ordered = [scene["verts_cam_list"][i] for i in order] if need_gpu else []
     kps_ordered = [scene["kps70_cam_list"][i] for i in order]
     vms_ordered = [scene["valid_masks"][i] for i in order]
-    N = len(verts_ordered)
-    T = len(verts_ordered[0])
+    N = len(kps_ordered)
+    T = len(kps_ordered[0])
 
     # Compute global depth bounds across all valid frames & people (prevents frame-to-frame depth flicker!)
-    z_vals = []
-    for v, vm in zip(verts_ordered, vms_ordered, strict=True):
-        sel = v[vm] if vm.any() else v
-        z_vals.append(sel[..., 2].ravel())
-    all_z = np.concatenate(z_vals)
-    z_near = max(0.3, float(np.percentile(all_z, 1)) - 0.15)
-    z_far = max(z_near + 0.5, float(np.percentile(all_z, 99)) + 0.35)
+    if need_gpu:
+        z_vals = []
+        for v, vm in zip(verts_ordered, vms_ordered, strict=True):
+            sel = v[vm] if vm.any() else v
+            z_vals.append(sel[..., 2].ravel())
+        all_z = np.concatenate(z_vals)
+        z_near = max(0.3, float(np.percentile(all_z, 1)) - 0.15)
+        z_far = max(z_near + 0.5, float(np.percentile(all_z, 99)) + 0.35)
+    else:
+        z_near, z_far = 0.5, 10.0
 
-    pass_set = set(passes)
-    need_gpu = bool(pass_set & {"scail2_drive", "scail2_mask", "depth", "normal", "person_masks"})
     gpu_r = _ComfyPassRenderer(dst_w, dst_h, K_dst, scene["faces"], device=device) if need_gpu else None
 
     out_files: dict[str, Path] = {}
@@ -509,6 +522,7 @@ def export_comfyui_passes(
             out_files[key] = fp
             writers[key] = _FfmpegWriter(fp, dst_w, dst_h, fps)
 
+    succeeded = False
     try:
         for t in tqdm(range(T), desc=f"Exporting ComfyUI passes ({dst_w}x{dst_h}, {N}p)", unit="frame"):
             active_slots = [slot for slot in range(N) if vms_ordered[slot][t]]
@@ -534,9 +548,10 @@ def export_comfyui_passes(
                 k_t = [kps_ordered[slot][t] for slot in active_slots]
                 op_rgb = render_openpose_frame(k_t, K_dst, dst_w, dst_h)
                 writers["openpose"].write(op_rgb)
+        succeeded = True
     finally:
         for w in writers.values():
-            w.close()
+            w.close(commit=succeeded)
 
     manifest = {
         "schema_version": 1,

@@ -656,6 +656,7 @@ def run_video(
                 fps=fps,
                 output_dir=output_dir,
                 stem=stem,
+                device=options.device,
             )
 
         del mhr
@@ -838,6 +839,7 @@ def run_video(
             fps=fps,
             output_dir=output_dir,
             stem=stem,
+            device=options.device,
         )
 
     del mhr

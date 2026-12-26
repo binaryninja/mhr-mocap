@@ -1048,6 +1048,51 @@ def test_v13_comfyui_scail2_helpers_and_openpose_render():
     assert img.shape == (896, 512, 3) and img.dtype == np.uint8 and int((img > 0).sum()) > 500
 
 
+def test_canonical_smplx_betas_zeroed_and_hand_entry_guard():
+    """Verify SMPL-X/AMASS betas are zeroed (not raw MHR shape) and hand-entry frames are not falsely spike-attenuated."""
+    from mhr_mocap.mapping import (
+        SMPLX55_TO_MHR_POS_NAME,
+        SMPLX55_TO_MHR_ROT_NAME,
+        extract_canonical_smplx_params,
+    )
+    from mhr_mocap.optimizer import _compute_hand_scales_and_weights
+
+    names = list(dict.fromkeys(SMPLX55_TO_MHR_POS_NAME + SMPLX55_TO_MHR_ROT_NAME))
+    J = len(names)
+    T = 4
+    eye = np.broadcast_to(np.eye(3, dtype=np.float32), (J, 3, 3)).copy()
+    jrots = np.repeat(eye[None], T, axis=0)
+    jc = np.zeros((T, J, 3), dtype=np.float32)
+    R_c2w = np.repeat(np.eye(3, dtype=np.float32)[None], T, axis=0)
+    shape_mhr = np.linspace(1.0, 4.5, 45, dtype=np.float32)
+
+    incam, glob = extract_canonical_smplx_params(
+        jrots_native=jrots,
+        rest_jrots_native=eye,
+        jcoords_cam=jc,
+        jcoords_world=jc,
+        rest_jcoords_native=jc[0],
+        R_c2w=R_c2w,
+        mhr_joint_names=names,
+        shape_mhr=shape_mhr,
+    )
+    assert np.all(incam["betas"] == 0.0) and np.all(glob["betas"] == 0.0)
+    assert np.allclose(glob["body_pose"], 0.0, atol=1e-6)
+
+    # Hand-entry guard: frame 0 unobserved (conf=0, xy=0), frame 1+2 cleanly observed -> frame 1 must NOT be attenuated!
+    kp = torch.zeros((4, 70, 2), dtype=torch.float32)
+    conf = torch.full((4, 70), 0.9, dtype=torch.float32)
+    ferr = torch.full((4, 70), 1.5, dtype=torch.float32)
+    bbox_h = torch.full((4,), 1000.0, dtype=torch.float32)
+    kp[1:, 62] = torch.tensor([600.0, 500.0])
+    kp[1:, 53] = torch.tensor([600.0, 450.0])
+    kp[1:, 50] = torch.tensor([600.0, 400.0])
+    kp[1:, 42:62] = torch.tensor([600.0, 440.0])
+    conf[0, 42:63] = 0.0  # hand absent on frame 0
+    _, w_lf, _, _ = _compute_hand_scales_and_weights(kp, conf, ferr, bbox_h)
+    assert float(w_lf[1, 4]) > 0.75, f"Hand-entry frame 1 was falsely attenuated: w={float(w_lf[1, 4]):.3f}"
+
+
 
 
 

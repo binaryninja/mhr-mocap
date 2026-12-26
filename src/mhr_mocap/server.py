@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import queue
 import shutil
+import socket
 import sqlite3
 import threading
 import time
@@ -23,7 +25,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from mhr_mocap import __version__
 from mhr_mocap.assets import Assets
@@ -45,14 +47,66 @@ def sign_webhook_payload(secret: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
+def _is_forbidden_ip(ip_str: str) -> bool:
+    ip = ipaddress.ip_address(ip_str)
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _check_url_target(url: str, label: str, allow_private_urls: bool = False) -> None:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{label} must be a valid http(s) URL")
+    if allow_private_urls:
+        return
+    host = parsed.hostname
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        ipaddress.ip_address(host)
+        addrs = [host]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"{label} host could not be resolved: {host}") from exc
+        addrs = [info[4][0] for info in infos]
+    if not addrs or any(_is_forbidden_ip(a) for a in addrs):
+        raise ValueError(
+            f"{label} resolves to a private, loopback, or link-local address (blocked for SSRF protection; "
+            "pass allow_private_urls=True / --allow-private-urls for trusted internal networks)"
+        )
+
+
+def _build_safe_opener(label: str, allow_private_urls: bool = False) -> urllib.request.OpenerDirector:
+    class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            _check_url_target(newurl, label, allow_private_urls=allow_private_urls)
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+    return urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def deliver_webhook(
     url: str,
     payload: dict[str, Any],
     secret: str | None = None,
     retries: int = 3,
     timeout_s: float = 10.0,
+    allow_private_urls: bool = False,
 ) -> str:
     """POST a JSON webhook payload with optional HMAC-SHA256 signature and exponential backoff."""
+    try:
+        _check_url_target(url, "webhook_url", allow_private_urls=allow_private_urls)
+    except ValueError as exc:
+        log.warning("Blocked webhook URL %s: %s", url, exc)
+        return f"blocked:{exc}"
+
     body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
@@ -63,11 +117,12 @@ def deliver_webhook(
     if secret:
         headers["X-MHR-Mocap-Signature"] = sign_webhook_payload(secret, body)
 
+    opener = _build_safe_opener("webhook_url", allow_private_urls=allow_private_urls)
     last_err = ""
     for attempt in range(retries):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with opener.open(req, timeout=timeout_s) as resp:
                 code = int(getattr(resp, "status", 200))
                 if 200 <= code < 300:
                     return f"delivered:{code}"
@@ -105,6 +160,12 @@ class JobOptionsSchema(BaseModel):
     min_track_frames: int = Field(default=10, ge=1)
     min_box_height_frac: float = Field(default=0.12, ge=0.0, le=1.0)
     interperson_collision: bool = True
+
+    @model_validator(mode="after")
+    def _check_time_range(self) -> JobOptionsSchema:
+        if self.start is not None and self.end is not None and self.end <= self.start:
+            raise ValueError(f"end ({self.end}) must exceed start ({self.start})")
+        return self
 
     def to_options(self, device: str = "cuda") -> Options:
         return Options(
@@ -248,14 +309,55 @@ class JobStore:
                 ).fetchall()
         return [dict(r) for r in rows]
 
+    _UPDATABLE_COLS = frozenset(
+        {
+            "status",
+            "stage",
+            "progress",
+            "webhook_status",
+            "diagnostics_json",
+            "artifacts_json",
+            "error",
+            "started_at",
+            "finished_at",
+        }
+    )
+
     def update(self, job_id: str, **fields: Any) -> None:
         if not fields:
             return
+        invalid = set(fields) - self._UPDATABLE_COLS
+        if invalid:
+            raise ValueError(f"Invalid job column(s): {sorted(invalid)}")
         cols = ", ".join(f"{k} = ?" for k in fields)
         vals = list(fields.values()) + [job_id]
         with self._lock:
             self._conn.execute(f"UPDATE jobs SET {cols} WHERE job_id = ?", vals)
             self._conn.commit()
+
+    def claim_queued(self, job_id: str) -> bool:
+        """Atomically transition a `queued` job to `running`; returns False if already cancelled/started."""
+        now = _utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status='running', stage='starting', progress=0.01, started_at=? "
+                "WHERE job_id=? AND status='queued'",
+                (now, job_id),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
+
+    def cancel_if_queued(self, job_id: str) -> bool:
+        """Atomically transition a `queued` job to `cancelled`; returns False if already running/finished."""
+        now = _utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE jobs SET status='cancelled', stage='cancelled', finished_at=? "
+                "WHERE job_id=? AND status='queued'",
+                (now, job_id),
+            )
+            self._conn.commit()
+            return cur.rowcount == 1
 
     def recover_on_startup(self) -> list[str]:
         """Mark interrupted `running` jobs failed and return IDs of remaining `queued` jobs."""
@@ -281,13 +383,20 @@ class JobWorker:
         assets: Assets,
         runner: Callable[..., Any] = run_video,
         device: str = "cuda",
-        webhook_fn: Callable[..., str] = deliver_webhook,
+        webhook_fn: Callable[..., str] | None = None,
+        allow_private_urls: bool = False,
     ):
         self.store = store
         self.assets = assets
         self.runner = runner
         self.device = device
-        self.webhook_fn = webhook_fn
+        self.allow_private_urls = allow_private_urls
+        if webhook_fn is not None:
+            self.webhook_fn = webhook_fn
+        else:
+            self.webhook_fn = lambda url, payload, secret=None: deliver_webhook(
+                url, payload, secret=secret, allow_private_urls=allow_private_urls
+            )
         self._q: queue.Queue[str | None] = queue.Queue()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -332,12 +441,13 @@ class JobWorker:
                 self._q.task_done()
 
     def _run_one(self, job_id: str) -> None:
+        if not self.store.claim_queued(job_id):
+            return
         rec = self.store.get(job_id)
-        if rec is None or rec["status"] == "cancelled":
+        if rec is None:
             return
 
         self.active_job_id = job_id
-        self.store.update(job_id, status="running", stage="starting", progress=0.01, started_at=_utc_now())
 
         opts_dict = json.loads(rec["options_json"])
         opts = JobOptionsSchema(**opts_dict).to_options(device=self.device)
@@ -424,14 +534,20 @@ def _format_job(rec: dict[str, Any]) -> JobResponse:
     )
 
 
-def _validate_http_url(url: str, label: str) -> None:
-    parsed = urllib.parse.urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail=f"{label} must be a valid http(s) URL")
+def _validate_http_url(url: str, label: str, allow_private_urls: bool = False) -> None:
+    try:
+        _check_url_target(url, label, allow_private_urls=allow_private_urls)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-def _download_input_video(url: str, dst_dir: Path, max_bytes: int = 512 * 1024 * 1024) -> Path:
-    _validate_http_url(url, "video_url")
+def _download_input_video(
+    url: str,
+    dst_dir: Path,
+    max_bytes: int = 512 * 1024 * 1024,
+    allow_private_urls: bool = False,
+) -> Path:
+    _validate_http_url(url, "video_url", allow_private_urls=allow_private_urls)
     parsed = urllib.parse.urlparse(url)
     suffix = Path(parsed.path).suffix.lower()
     if suffix not in ALLOWED_VIDEO_EXTS:
@@ -439,18 +555,23 @@ def _download_input_video(url: str, dst_dir: Path, max_bytes: int = 512 * 1024 *
     dst = dst_dir / f"input{suffix}"
     dst_dir.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(url, headers={"User-Agent": f"mhr-mocap/{__version__}"})
+    opener = _build_safe_opener("video_url", allow_private_urls=allow_private_urls)
     written = 0
-    with urllib.request.urlopen(req, timeout=60) as resp, dst.open("wb") as out:
-        while True:
-            chunk = resp.read(1 << 20)
-            if not chunk:
-                break
-            written += len(chunk)
-            if written > max_bytes:
-                out.close()
-                dst.unlink(missing_ok=True)
-                raise HTTPException(status_code=413, detail=f"Video exceeds max size ({max_bytes // (1024*1024)} MB)")
-            out.write(chunk)
+    try:
+        with opener.open(req, timeout=60) as resp, dst.open("wb") as out:
+            while True:
+                chunk = resp.read(1 << 20)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if written > max_bytes:
+                    out.close()
+                    dst.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail=f"Video exceeds max size ({max_bytes // (1024*1024)} MB)")
+                out.write(chunk)
+    except ValueError as exc:
+        dst.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return dst
 
 
@@ -458,9 +579,10 @@ def create_app(
     work_dir: Path | str = "./jobs",
     assets: Assets | None = None,
     runner: Callable[..., Any] = run_video,
-    webhook_fn: Callable[..., str] = deliver_webhook,
+    webhook_fn: Callable[..., str] | None = None,
     device: str = "cuda",
     allow_local_paths: bool = False,
+    allow_private_urls: bool = False,
     api_key: str | None = None,
     max_upload_bytes: int = 512 * 1024 * 1024,
 ) -> FastAPI:
@@ -471,7 +593,14 @@ def create_app(
     expected_key = api_key if api_key is not None else os.environ.get("MHR_MOCAP_API_KEY", "").strip() or None
 
     store = JobStore(work_root / "jobs.db")
-    worker = JobWorker(store=store, assets=resolved_assets, runner=runner, device=device, webhook_fn=webhook_fn)
+    worker = JobWorker(
+        store=store,
+        assets=resolved_assets,
+        runner=runner,
+        device=device,
+        webhook_fn=webhook_fn,
+        allow_private_urls=allow_private_urls,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -524,7 +653,7 @@ def create_app(
         if bool(req.video_path) == bool(req.video_url):
             raise HTTPException(status_code=400, detail="Provide exactly one of `video_path` or `video_url`")
         if req.webhook_url:
-            _validate_http_url(req.webhook_url, "webhook_url")
+            _validate_http_url(req.webhook_url, "webhook_url", allow_private_urls=allow_private_urls)
 
         job_id = uuid.uuid4().hex[:16]
         job_dir = work_root / job_id
@@ -542,7 +671,9 @@ def create_app(
                 raise HTTPException(status_code=404, detail=f"Video file not found: {vid_p}")
         else:
             assert req.video_url is not None
-            vid_p = _download_input_video(req.video_url, job_dir / "input", max_bytes=max_upload_bytes)
+            vid_p = _download_input_video(
+                req.video_url, job_dir / "input", max_bytes=max_upload_bytes, allow_private_urls=allow_private_urls
+            )
 
         rec = store.create(
             job_id=job_id,
@@ -567,7 +698,7 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=422, detail=f"Invalid options_json: {exc}") from exc
         if webhook_url:
-            _validate_http_url(webhook_url, "webhook_url")
+            _validate_http_url(webhook_url, "webhook_url", allow_private_urls=allow_private_urls)
 
         orig_name = Path(file.filename or "upload.mp4").name
         suffix = Path(orig_name).suffix.lower()
@@ -628,9 +759,10 @@ def create_app(
         rec = store.get(job_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Job not found")
-        if rec["status"] != "queued":
-            raise HTTPException(status_code=409, detail=f"Cannot cancel job in state {rec['status']!r}")
-        store.update(job_id, status="cancelled", stage="cancelled", finished_at=_utc_now())
+        if not store.cancel_if_queued(job_id):
+            latest = store.get(job_id)
+            cur_status = latest["status"] if latest else rec["status"]
+            raise HTTPException(status_code=409, detail=f"Cannot cancel job in state {cur_status!r}")
         return _format_job(store.get(job_id))  # type: ignore[arg-type]
 
     @app.get("/v1/jobs/{job_id}/artifacts/{filename:path}", dependencies=[Depends(verify_auth)])

@@ -11,7 +11,11 @@ import numpy as np
 
 
 def probe_video(path: Path | str) -> dict:
-    """Return {'fps': float, 'width': int, 'height': int, 'frames': int, 'duration': float}."""
+    """Return {'fps': float, 'width': int, 'height': int, 'frames': int, 'duration': float, 'vfr': bool}.
+
+    Accounts for display-matrix rotation metadata (90/270 deg portrait videos) so reported width
+    and height match ffmpeg's auto-rotated decoded frames.
+    """
     path = Path(path)
     cmd = [
         "ffprobe",
@@ -20,7 +24,7 @@ def probe_video(path: Path | str) -> dict:
         "-select_streams",
         "v:0",
         "-show_entries",
-        "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,duration",
+        "stream=width,height,r_frame_rate,avg_frame_rate,nb_frames,duration:stream_tags=rotate:stream_side_data=rotation",
         "-of",
         "json",
         str(path),
@@ -34,12 +38,31 @@ def probe_video(path: Path | str) -> dict:
         num, _, den = val.partition("/")
         return float(num) / float(den or 1.0)
 
-    fps = parse_rate(stream.get("avg_frame_rate")) or parse_rate(stream.get("r_frame_rate")) or 30.0
+    avg_fps = parse_rate(stream.get("avg_frame_rate"))
+    r_fps = parse_rate(stream.get("r_frame_rate"))
+    fps = avg_fps or r_fps or 30.0
+    vfr = bool(avg_fps > 0.0 and r_fps > 0.0 and abs(r_fps - avg_fps) / max(avg_fps, 1e-6) > 0.05)
+
     width = int(stream["width"])
     height = int(stream["height"])
+    rot = 0
+    if isinstance(stream.get("tags"), dict) and "rotate" in stream["tags"]:
+        try:
+            rot = int(round(float(stream["tags"]["rotate"])))
+        except (TypeError, ValueError):
+            rot = 0
+    for sd in stream.get("side_data_list") or []:
+        if isinstance(sd, dict) and "rotation" in sd:
+            try:
+                rot = int(round(float(sd["rotation"])))
+            except (TypeError, ValueError):
+                pass
+    if abs(rot) % 180 == 90:
+        width, height = height, width
+
     nb_frames = int(stream["nb_frames"]) if str(stream.get("nb_frames", "")).isdigit() else 0
     duration = float(stream["duration"]) if stream.get("duration") not in (None, "N/A") else (nb_frames / fps if nb_frames else 0.0)
-    return {"fps": fps, "width": width, "height": height, "frames": nb_frames, "duration": duration}
+    return {"fps": fps, "width": width, "height": height, "frames": nb_frames, "duration": duration, "vfr": vfr}
 
 
 def cut_or_resample(
@@ -110,6 +133,11 @@ def extract_frames(video_path: Path | str, frame_dir: Path | str) -> tuple[int, 
         "-y",
         "-i",
         str(video_path),
+    ]
+    if meta.get("vfr"):
+        # Normalize variable-frame-rate phone videos to constant avg_frame_rate so frame indices stay synced
+        cmd += ["-vf", f"fps={meta['fps']:.6f}"]
+    cmd += [
         "-qscale:v",
         "2",
         "-start_number",

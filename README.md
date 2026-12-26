@@ -15,7 +15,7 @@
 ### Measured Benefits
 
 - **Dramatically tighter world grounding & trajectories (even with ZERO camera calibration):**
-  - On **AIST++ `pose_test`** (10 dance genres, 2,635 real 3D GT frames), `mhr-mocap` v1.2 with **auto-calibrated FOV & floor (`autoK`, zero GT camera info)** beats raw SAM 3D Body *(given GT intrinsics + GT camera rotation)* on **every metric** — cutting `W-MPJPE₁₀₀` by **-31.3%** (`123.2 → 84.6 mm`, `82.4 mm` with known `K`), cutting `RTE` by **-37.3%** (`2.40% → 1.44%`), cutting `PA-MPJPE₁₇` to **`31.59 mm` (`31.27 mm` knownK)** (beating `SAM3DB_Smooth` on 9/10 genres), reducing world acceleration jitter **5.8×** (`31.4 → 5.41 m/s²`), and achieving **`0.85°`** (`0.79°` knownK) world gravity tilt.
+  - On **AIST++ `pose_test`** (10-genre stratified subset, 2,635 real 3D GT frames), `mhr-mocap` v1.2 with **auto-calibrated FOV & floor (`autoK`, zero GT camera info)** beats raw SAM 3D Body *(given GT intrinsics + GT camera rotation)* on **every metric** — cutting `W-MPJPE₁₀₀` by **-31.3%** (`123.2 → 84.6 mm`, `82.4 mm` with known `K`), cutting `RTE` by **-40.0%** in travel % (`2.40% → 1.44%`, `-37.3%` in mm: `66.62 → 41.78 mm`), cutting `PA-MPJPE₁₇` to **`31.59 mm` (`31.27 mm` knownK)** (beating `SAM3DB_Smooth` on 9/10 genres), reducing world acceleration jitter **5.8×** (`31.41 → 5.41 m/s²`), and achieving **`0.85°`** (`0.79°` knownK) world gravity tilt.
   - On **ASPset-510 `test`** (24 distant outdoor Vicon sports clips = 12 dev + 12 strictly unseen holdout, 2,911 frames), `mhr-mocap` v1.2 cuts `W-MPJPE₁₀₀` by **-38.6% (`autoK`) / -43.5% (`knownK`)** (`337.2 → 207.1 / 190.6 mm`), cuts `WA-MPJPE₁₀₀` in half (**-51.9%**, `222.4 → 106.9 mm`), cuts `RTE` **2.6×** (`7.12% → 2.73%`), cuts floor tilt to **`1.53° / 1.51°`**, beats `SAM3DB_Raw` & `SAM3DB_Smooth` on full 13-joint `PA-MPJPE` (`39.27 → 38.64 / 38.45 mm`), and slashes world acceleration error **8.6×** (`74.4 → 8.61 m/s²`) — generalizing identically on the 12 unseen holdout clips (`W-MPJPE₁₀₀ 185.3 mm`, `tilt 1.58°`).
 - **Sweeps ExMR across ALL metrics on 6/6 real dance clips (body & feet) AND 6/6 expressive hand clips (900 f incl. 2 unseen holdout):**
   - **Body & Feet** (held-out RTMW-x + optical flow across 1,258 dance frames): **-42%** all-joint error (`14.70 → 8.58 px`), **-46%** foot error (`15.30 → 8.26 px`), **-43%** leg error (`19.64 → 11.17 px`), **-41%** arm error (`15.35 → 9.08 px`), **-64%** grounded vertical drift (`11.98 → 4.27 cm`), **-14%** planted foot skate (`0.511 → 0.439 m/s`), **smoother 3D global motion** (`11.01 → 10.52 m/s²` accel, `214.1 → 196.8 m/s³` jerk), **2.1×** tighter gravity (`1.88° → 0.90°`), and **`0.00 mm`** floor penetration — winning **every metric on 6/6 clips**.
@@ -33,7 +33,8 @@
 - **Flat-floor assumption & moving-camera translation drift on long dollies/aerials:** Floor calibration assumes a single locally planar ground surface (not stairs or uneven terrain). In moving-camera mode (without `-s`), gravity-anchored VO removes rotation/horizon drift (`4.10° → 0.34°`), and v1.2 compensates grounded-inferred dolly velocity across airborne hops (`W-MPJPE₁₀₀` `94.1 → 81.0 mm`, `1.835 vs 1.856 m` travel), but sustained camera dollies with zero grounded footsteps still lack metric scene SLAM.
 - **Kinematic SMPL-X mapping (not native SMPL-X mesh fitting):** Optimization runs directly on Meta MHR; exported `smplx_*` / BVH / AMASS files map MHR joint rotations onto the 55-joint skeleton with zeroed SMPL-X `betas` (native MHR shape/pose parameters are saved separately under `mhr_*`).
 - **Occluded hands & hand-to-hand contact:** When a hand is fully occluded behind the body or heavily motion-blurred, finger pose falls back to validity-interpolated temporal priors rather than visual observation; explicit physical hand-to-hand interpenetration (e.g., tightly clasped fingers) is not yet penalized.
-- **Gated & mixed-license upstream weights:** `mhr-mocap` code is Apache-2.0, default detector/tracker (`torchvision`/`scipy`) is BSD-3-Clause, and vendored MoGe-2 is MIT (zero AGPL dependencies by default), but required body/pose checkpoints still come from gated Meta HuggingFace repos (`SAM` / `Sapiens` licenses). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
+- **Benchmark scope (not yet evaluated on all literature baselines/splits):** Current 3D GT numbers cover static-camera subsets of AIST++ (10 clips) and ASPset-510 (24 clips) benchmarked against raw/smoothed SAM 3D Body (measured on v1.2.0), plus 6 dance clips and 6 hand clips against ExMR via held-out 2D `RTMW-x` keypoints. Formal head-to-head 3D GT evaluations against moving-camera / whole-body world-grounded models (`GVHMR`, `WHAM`, `PromptHMR`, `ExMR`) on `EMDB`, `RICH`, `MOYO`, `ARCTIC`, and multi-person 3D GT benchmarks (`Hi4D`, `CHI3D`) are not yet included.
+- **Gated & mixed-license upstream weights:** `mhr-mocap` code is Apache-2.0, default detector/tracker (`torchvision`/`scipy`) is BSD-3-Clause, and vendored MoGe-2 is MIT (zero AGPL dependencies by default), but required body/pose checkpoints still come from gated Meta HuggingFace repos (`SAM License` / `Meta Sapiens2 License`, with acceptable-use restrictions). Optional `nvdiffrast` rendering is Non-Commercial. Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
 
 ---
 
@@ -69,7 +70,7 @@ Close-up crops showing `RED = ExMR` (HaMeR + SMPL-X), `GREEN = mhr-mocap v1.1` (
 
 ## Benchmark Results
 
-Evaluated across **5,546 real 3D ground-truth frames** (AIST++ & ASPset-510, including **12 strictly unseen holdout clips**), **6 real dance clips head-to-head vs ExMR** (held-out RTMW-x + optical flow), and **moving-camera 3D GT & handheld video**. Full per-genre tables, solver progression (`v1 → v5`), and metric definitions are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), with raw JSONs in [`benchmarks/`](benchmarks/).
+Evaluated on **v1.2.0** across **5,546 real static-camera 3D ground-truth frames** (stratified AIST++ 10-clip & ASPset-510 24-clip subsets, including **12 strictly unseen holdout clips**, frame-weighted means), **6 real dance clips & 6 expressive hand clips head-to-head vs ExMR** (held-out 2D `RTMW-x` + optical flow, unweighted clip means), and **1 synthetic moving-camera 3D GT clip + 1 real handheld video**. Full per-genre tables, solver progression (`v1 → v1.2.0`), and metric definitions are in [docs/BENCHMARKS.md](docs/BENCHMARKS.md), with raw JSONs in [`benchmarks/`](benchmarks/).
 
 ### 1. AIST++ `pose_test` — All 10 Dance Genres (2,635 Real Multi-View 3D GT Frames @ 30 fps)
 
@@ -77,8 +78,8 @@ Evaluated across **5,546 real 3D ground-truth frames** (AIST++ & ASPset-510, inc
 
 | Method | MPJPE₁₇ (mm ↓) | PA-MPJPE₁₇ (mm ↓) | Body-12 PA (mm ↓) | Ankles (mm ↓) | Wrists (mm ↓) | Local ACC (m/s² ↓) | W-MPJPE₁₀₀ (mm ↓) | WA-MPJPE₁₀₀ (mm ↓) | RTE (mm / % ↓) | World Y Std (mm ↓) | World ACC (m/s² ↓) | Floor Tilt (° ↓) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `SAM3DB_Raw` *(GT K + GT R)* | 79.34 | 33.94 | 40.15 | 86.06 | 93.65 | 17.29 | 123.19 | 84.72 | 66.63 / 2.40% | 14.14 | 31.41 | *(GT)* |
-| `SAM3DB_Smooth` *(GT K + GT R)* | 77.73 | 32.83 | 38.74 | **82.04** | 90.46 | 6.79 | 113.86 | 80.05 | 62.68 / 2.26% | 12.63 | 9.41 | *(GT)* |
+| `SAM3DB_Raw` *(GT K + GT R)* | 79.35 | 33.94 | 40.15 | 86.06 | 93.65 | 17.28 | 123.19 | 84.72 | 66.62 / 2.40% | 14.14 | 31.41 | *(GT)* |
+| `SAM3DB_Smooth` *(GT K + GT R)* | 77.74 | 32.83 | 38.75 | **82.05** | 90.46 | 6.79 | 113.86 | 80.05 | 62.67 / 2.26% | 12.63 | 9.41 | *(GT)* |
 | **`mhr-mocap` v1.2 (`autoK`, ZERO GT K)** | 77.65 | 31.59 | 36.54 | 91.97 | 90.80 | 6.07 | 84.59 *(-31.3%)* | 67.79 | **41.78 / 1.44%** | **10.23** | **5.41** *(5.8×)* | 0.85° |
 | **`mhr-mocap` v1.2 (`knownK`)** | **75.59** | **31.27** | **36.05** | 88.21 | **87.37** | **6.06** | **82.44** *(-33.1%)* | **67.00** | 47.80 / 1.61% | 10.64 | **5.41** *(5.8×)* | **0.79°** |
 
@@ -240,6 +241,23 @@ mhr-mocap batch ./videos -o ./batch_out --mode accurate -s --no-render
 mhr-mocap batch manifest.json -o ./batch_out --json-logs
 ```
 
+### ComfyUI Control Passes (`mhr-mocap comfyui`)
+
+Export frame-accurate, temporally consistent 3D conditioning videos directly from any completed single- or multi-person `mhr-mocap` output directory (for **SCAIL-2**, **Wan-VACE**, **Wan-Animate**, or **SteadyDancer**):
+
+```bash
+# Export all passes (SCAIL-2 mesh drive, exact RGB identity mask, inverse depth, normal, OpenPose, person masks)
+mhr-mocap comfyui outputs/duet --short-side 512 --sort-by left_to_right
+
+# CPU/OpenPose-only pass (zero nvdiffrast dependency required)
+mhr-mocap comfyui outputs/duet --passes openpose --width 512 --height 896
+
+# SCAIL-2 Replacement Mode (white background identity mask)
+mhr-mocap comfyui outputs/duet --replacement-mode
+```
+
+Writes `comfyui_manifest.json` plus `<stem>_scail2_drive.mp4`, `<stem>_scail2_mask.mp4`, `<stem>_depth.mp4`, `<stem>_normal.mp4`, `<stem>_openpose.mp4`, and `<stem>_person_XX_mask.mp4` into `<run_dir>/comfyui/` (or `-o <dir>`). GPU mesh passes require optional `nvdiffrast`; `--passes openpose` works without it.
+
 ### ExMR Drop-In Wrapper (`tools/demo.py`)
 
 ```bash
@@ -283,12 +301,14 @@ curl -X POST http://localhost:8080/v1/jobs/upload \
 
 Every webhook callback includes `X-MHR-Mocap-Event` (`job.completed` or `job.failed`), `X-MHR-Mocap-Job-Id`, and `X-MHR-Mocap-Signature: sha256=<hex>` computed as `HMAC-SHA256(webhook_secret, raw_body)`.
 
+> **Security defaults:** By default, `mhr-mocap serve` disables `video_path` local file submission (enable only for trusted internal deployments with `--allow-local-paths`) and blocks `video_url` / `webhook_url` targets (and HTTP redirects) resolving to loopback, private, or link-local IP ranges for SSRF protection (opt in for private LAN/localhost callbacks with `--allow-private-urls`). See [SECURITY.md](SECURITY.md).
+
 ---
 
 ## Docker & `docker-compose`
 
 ```bash
-# Build CUDA 12.8 image
+# Build CUDA 12.8 image (nvdiffrast is opt-in via --build-arg INSTALL_NVDIFFRAST=1 due to its non-commercial license)
 docker compose build
 
 # Download checkpoints into persistent `mocap-cache` volume
@@ -324,4 +344,4 @@ Writes shared scene outputs at `<output_dir>/` plus ExMR-compatible per-person s
 
 ## Licensing
 
-`mhr-mocap`'s original code is licensed under **Apache-2.0** ([LICENSE](LICENSE)), the default person detector (`torchvision` Faster R-CNN v2) and tracker (`scipy` ByteTrack) are **BSD-3-Clause**, and vendored **MoGe-2** is **MIT** — **zero AGPL dependencies are installed or used by default**. Downstream body/pose checkpoints carry their own upstream licenses (**SAM 3D Body SAM License**, **Sapiens2**, **MHR Apache-2.0**). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.
+`mhr-mocap`'s original code is licensed under **Apache-2.0** ([LICENSE](LICENSE)), the default person detector (`torchvision` Faster R-CNN v2) and tracker (`scipy` ByteTrack) are **BSD-3-Clause**, and vendored **MoGe-2** / **utils3d** are **MIT** (with **DINOv2** under **Apache-2.0**) — **zero AGPL dependencies are installed or used by default**. Downstream body/pose checkpoints carry their own upstream licenses (**SAM 3D Body SAM License**, **Meta Sapiens2 License**, **MHR Apache-2.0**). Review [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) before commercial redistribution.

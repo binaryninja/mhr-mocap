@@ -35,6 +35,7 @@ services:
     environment:
       MHR_MOCAP_CACHE_DIR: /cache
       HF_HOME: /cache/huggingface
+      TORCH_HOME: /cache/torch
       HF_TOKEN: ${HF_TOKEN:-}
     volumes:
       - mocap-cache:/cache

@@ -1,6 +1,6 @@
 """mhr-mocap: World-grounded differentiable 3D human body, foot, and hand motion capture on Meta MHR."""
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 def __getattr__(name: str):

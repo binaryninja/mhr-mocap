@@ -191,6 +191,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--work-dir", type=Path, default=Path("./jobs"), help="Directory for job DB and artifacts")
     p_srv.add_argument("--checkpoint-dir", dest="checkpoint_dir", type=Path, default=None)
     p_srv.add_argument("--allow-local-paths", action="store_true", help="Allow submitting server-local video paths")
+    p_srv.add_argument(
+        "--allow-private-urls",
+        action="store_true",
+        help="Allow video_url and webhook_url targeting private/loopback networks (disabled by default for SSRF protection)",
+    )
 
     # 6. comfyui
     p_cui = sub.add_parser(
@@ -295,6 +300,7 @@ def main(argv: list[str] | None = None) -> int:
             work_dir=args.work_dir,
             assets=assets,
             allow_local_paths=args.allow_local_paths,
+            allow_private_urls=args.allow_private_urls,
         )
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
         return 0

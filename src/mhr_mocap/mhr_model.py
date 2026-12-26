@@ -17,7 +17,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from mhr_mocap.assets import resolve_sam3db_repo
+from mhr_mocap.assets import default_cache_dir, resolve_sam3db_repo
 
 
 class MHRBodyModel(nn.Module):
@@ -65,7 +65,7 @@ class MHRBodyModel(nn.Module):
             sig = hashlib.sha1(
                 f"{ckpt_path.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()
             ).hexdigest()[:16]
-            cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "mhr_mocap"
+            cache_dir = default_cache_dir()
             buf_cache_path = cache_dir / f"mhr_head_buffers_{sig}.pt"
             if buf_cache_path.is_file():
                 cached = torch.load(str(buf_cache_path), map_location="cpu", weights_only=True)

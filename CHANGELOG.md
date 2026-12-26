@@ -2,6 +2,30 @@
 
 All notable changes to `mhr-mocap` are documented here.
 
+## [1.4.0] - 2026-12-26
+
+ComfyUI Control Pass Exporter, Server Security Hardening, and Public Release Preparation.
+
+### Added
+- **ComfyUI control pass exporter (`mhr-mocap comfyui`, `comfyui.py`):** Exports frame-accurate, globally depth-normalized 3D conditioning videos directly from completed single- or multi-person runs: SCAIL-2 shaded mesh drive (`scail2_drive.mp4`), exact pure-RGB identity mask (`scail2_mask.mp4`, supporting Animation & Replacement modes), inverse Z-buffer depth (`depth.mp4`), camera-space surface normals (`normal.mp4`), Z-sorted 3D-projected OpenPose + 42-joint hands (`openpose.mp4`), and per-person binary masks (`person_XX_mask.mp4`), plus `comfyui_manifest.json`.
+- **Stage progress logging** during shoe optical flow, multi-person optimization stages, and export (`pipeline.py`, `optimizer.py`).
+- **Release & community documentation:** Added `SECURITY.md` and `CONTRIBUTING.md`.
+
+### Security
+- **SSRF & redirect protection (`server.py`, `cli.py`):** `video_url` downloads and `webhook_url` callbacks now resolve DNS and block loopback, private, link-local, multicast, and reserved IP targets (including across HTTP redirects) by default. Opt in for trusted internal networks via `allow_private_urls=True` / `--allow-private-urls`.
+- **Atomic SQLite job state transitions (`server.py`):** Replaced check-then-act cancellation and worker claim logic with atomic `claim_queued` / `cancel_if_queued` `UPDATE ... WHERE status='queued'` queries, added explicit column allowlisting in `JobStore.update()`, and added `end > start` validation to `JobOptionsSchema`.
+
+### Fixed
+- **Zeroed SMPL-X/AMASS `betas` parity (`mapping.py`):** Fixed `extract_canonical_smplx_params` copying raw MHR shape coefficients into SMPL-X/AMASS `betas` (MHR's 45-D shape space is incompatible with SMPL-X PCA betas; native MHR shape remains under `mhr_shape`).
+- **Unified cache directory (`mhr_model.py`):** `MHRBodyModel` head-buffer cache now uses `default_cache_dir()` so `MHR_MOCAP_CACHE_DIR` (including Docker `/cache`) is respected.
+- **Atomic video writer cleanup & multi-GPU device support (`render.py`, `comfyui.py`, `pipeline.py`):** `_FfmpegWriter.close(commit=False)` now removes temporary `.tmp.mp4` files on exception instead of committing truncated videos; `render_videos` / `render_multi_person_videos` now respect `options.device` instead of hardcoding `.cuda()`.
+- **Display-rotation & VFR video handling (`video.py`):** `probe_video` now swaps `width`/`height` for 90°/270° rotated videos, and `extract_frames` normalizes strongly variable-frame-rate clips to constant `avg_frame_rate`.
+- **Long-video chunked smoothing & hand-entry guard (`optimizer.py`):** Eliminated double-smoothing on videos exceeding `chunk_size` (512 frames) and required observed neighbor frames before attenuating 1-frame finger teleport spikes.
+- **OpenCV package version detection (`doctor.py`):** Checks `opencv-python-headless` before `opencv-python`.
+
+### Changed
+- **Trimmed unused vendored MoGe-2 files & defaulted `nvdiffrast` opt-in in Docker:** Removed unused `gradio_3d_viewer` (1.3 MB `three.module.js`), `train`, `test`, and `scripts` folders from `src/mhr_mocap/third_party/moge_pkg/`; changed `Dockerfile` `ARG INSTALL_NVDIFFRAST` default from `1` to `0` due to `nvdiffrast`'s non-commercial license; updated `THIRD_PARTY_LICENSES.md` with exact Sapiens2, DINOv2, and `utils3d` attributions.
+
 ## [1.3.0] - 2026-12-23
 
 Multi-Person Coupled Scene Capture & Permissive Detector/Tracker Upgrade (Zero AGPL Dependencies by Default).

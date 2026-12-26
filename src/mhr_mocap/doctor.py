@@ -67,7 +67,7 @@ def run_doctor(assets: Assets | None = None) -> dict:
     required_pkgs = {
         "numpy": _pkg_version("numpy"),
         "scipy": _pkg_version("scipy"),
-        "cv2": _pkg_version("cv2", "opencv-python"),
+        "cv2": _pkg_version("cv2", "opencv-python-headless") or _pkg_version("cv2", "opencv-python"),
         "torchvision": _pkg_version("torchvision"),
         "safetensors": _pkg_version("safetensors"),
         "pycolmap": _pkg_version("pycolmap"),

@@ -193,8 +193,10 @@ def extract_canonical_smplx_params(
     transl_cam = (jcoords_cam[:, pelvis_idx].astype(np.float64) - J0_cam[None, :]).astype(np.float32)
     transl_world = (jcoords_world[:, pelvis_idx].astype(np.float64) - J0_native[None, :]).astype(np.float32)
 
-    # Project first 10 MHR identity shape components into (T, 10) for schema compatibility
-    betas10 = np.repeat(shape_mhr.reshape(1, -1)[:, :10].astype(np.float32), T, axis=0)
+    # Zeroed SMPL-X betas: MHR's 45-D identity shape space is not compatible with SMPL-X PCA betas
+    # (native MHR shape/scale parameters are preserved separately under `mhr_shape` / `mhr_scale`).
+    _ = shape_mhr
+    betas10 = np.zeros((T, 10), dtype=np.float32)
 
     smplx_incam = {
         "body_pose": body_pose,

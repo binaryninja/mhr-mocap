@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mhr-mocap"
-version = "1.3.0"
+version = "1.4.0"
 description = "World-grounded differentiable 3D human body, foot, and hand motion capture built on Meta MHR (zero SMPL-X/MANO required)."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE", "THIRD_PARTY_LICENSES.md"]
 requires-python = ">=3.11"
+authors = [
+    { name = "Jeremy Richards" },
+]
 keywords = [
     "motion-capture",
     "mocap",
@@ -91,9 +94,11 @@ all = [
 mhr-mocap = "mhr_mocap.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/your-org/mhr-mocap"
-Documentation = "https://github.com/your-org/mhr-mocap#readme"
-Issues = "https://github.com/your-org/mhr-mocap/issues"
+Homepage = "https://github.com/binaryninja/mhr-mocap"
+Repository = "https://github.com/binaryninja/mhr-mocap"
+Documentation = "https://github.com/binaryninja/mhr-mocap#readme"
+Changelog = "https://github.com/binaryninja/mhr-mocap/blob/main/CHANGELOG.md"
+Issues = "https://github.com/binaryninja/mhr-mocap/issues"
 
 [tool.setuptools]
 package-dir = { "" = "src" }

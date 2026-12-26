@@ -211,10 +211,18 @@ class _FfmpegWriter:
     def write(self, rgb_u8: np.ndarray) -> None:
         self.proc.stdin.write(np.ascontiguousarray(rgb_u8).tobytes())
 
-    def close(self) -> None:
-        self.proc.stdin.close()
+    def close(self, commit: bool = True) -> None:
+        if self.proc.stdin is not None and not self.proc.stdin.closed:
+            try:
+                self.proc.stdin.close()
+            except BrokenPipeError:
+                pass
         code = self.proc.wait()
+        if not commit:
+            self.tmp.unlink(missing_ok=True)
+            return
         if code != 0:
+            self.tmp.unlink(missing_ok=True)
             raise RuntimeError(f"ffmpeg writer exited with code {code}")
         os.replace(self.tmp, self.path)
 
@@ -230,6 +238,7 @@ def render_videos(
     output_dir: Path | str,
     stem: str,
     views: tuple[str, ...] = ("incam", "global", "incam_global"),
+    device: str = "cuda",
 ) -> dict[str, Path]:
     """Render single-person incam mesh overlay, world view with floor shadow, and side-by-side MP4s."""
     return render_multi_person_videos(
@@ -243,6 +252,7 @@ def render_videos(
         output_dir=output_dir,
         stem=stem,
         views=views,
+        device=device,
     )
 
 
@@ -258,6 +268,7 @@ def render_multi_person_videos(
     output_dir: Path | str,
     stem: str,
     views: tuple[str, ...] = ("incam", "global", "incam_global"),
+    device: str = "cuda",
 ) -> dict[str, Path]:
     """Render Z-buffered multi-color multi-person incam overlay, shared world view, and side-by-side MP4s."""
     out_dir = Path(output_dir)
@@ -273,7 +284,7 @@ def render_multi_person_videos(
     scale_side = min(1.0, 1920.0 / W) if "incam_global" in views and 2 * W > 3840 else 1.0
     out_paths = {v: out_dir / f"{stem}_{v}.mp4" for v in views}
 
-    incam_r = _MeshRenderer(W, H, K, faces) if any(v in views for v in ("incam", "incam_global")) else None
+    incam_r = _MeshRenderer(W, H, K, faces, device=device) if any(v in views for v in ("incam", "incam_global")) else None
     world_r = None
     if any(v in views for v in ("global", "incam_global")):
         if N == 1 and vms[0].all():
@@ -282,8 +293,8 @@ def render_multi_person_videos(
             Rw, Tw, g_len, g_cx, g_cz = _world_camera_multi(verts_world_list, vms)
         f_w = float(np.hypot(W, H)) / float(np.hypot(36.0, 24.0)) * 26.0
         Kw = np.array([[f_w, 0, W / 2], [0, f_w, H / 2], [0, 0, 1]], dtype=np.float32)
-        world_r = _MeshRenderer(W, H, Kw, faces, light=(0.0, 0.0, 0.0))
-        Rw, Tw = Rw.cuda(), Tw.cuda()
+        world_r = _MeshRenderer(W, H, Kw, faces, light=(0.0, 0.0, 0.0), device=device)
+        Rw, Tw = Rw.to(device), Tw.to(device)
         ground = world_r.render_ground(Rw, Tw, g_len, g_cx, g_cz)
 
     writers = {}
@@ -295,6 +306,7 @@ def render_multi_person_videos(
             writers[v] = _FfmpegWriter(p, W, H, fps)
 
     desc = f"Rendering MHR videos ({N} {'person' if N == 1 else 'people'})"
+    succeeded = False
     try:
         for i in tqdm(range(T), desc=desc, unit="frame"):
             active_ids = [p for p in range(N) if vms[p][i]]
@@ -302,11 +314,11 @@ def render_multi_person_videos(
             imgs = {}
             if incam_r is not None:
                 bgr = cv2.imread(str(paths[i]))[:H, :W]
-                rgb = torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).cuda()
-                vc_list = [torch.from_numpy(verts_cam_list[p][i]).cuda() for p in active_ids]
+                rgb = torch.from_numpy(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)).to(device)
+                vc_list = [torch.from_numpy(verts_cam_list[p][i]).to(device) for p in active_ids]
                 imgs["incam"] = incam_r.render_meshes_zbuf(vc_list, act_colors, rgb, alpha=0.84)
             if world_r is not None:
-                vw_list = [torch.from_numpy(verts_world_list[p][i]).cuda() for p in active_ids]
+                vw_list = [torch.from_numpy(verts_world_list[p][i]).to(device) for p in active_ids]
                 shad_list = []
                 for vw in vw_list:
                     sh = vw.clone()
@@ -327,7 +339,8 @@ def render_multi_person_videos(
                 writers["incam"].write(imgs["incam"].cpu().numpy())
             if "global" in writers:
                 writers["global"].write(imgs["global"].cpu().numpy())
+        succeeded = True
     finally:
         for w in writers.values():
-            w.close()
+            w.close(commit=succeeded)
     return out_paths

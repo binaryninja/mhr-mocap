@@ -225,13 +225,23 @@ def _compute_hand_scales_and_weights(
         swapped = can_swap[:, None] & (opp_dist < 0.80 * f_dist) & (f_dist > 0.75 * span[:, None])
         f_not_swapped = torch.where(swapped, torch.zeros_like(f_dist), torch.ones_like(f_dist))
 
-        # 3. 1-frame wrist-relative 2D teleport spike attenuation
+        # 3. 1-frame wrist-relative 2D teleport spike attenuation (only when both neighbors are observed!)
         f_temp_ok = torch.ones_like(f_dist)
         if T >= 3:
             f_rel = f_xy - w_xy[:, None, :]
             mid_pred = 0.5 * (f_rel[:-2] + f_rel[2:])
             spike = (f_rel[1:-1] - mid_pred).norm(dim=-1) / span[1:-1, None]
-            f_temp_ok[1:-1] = torch.exp(-(F.relu(spike - 0.42) / 0.25).square())
+            nb_valid = (
+                (f_c[:-2] > 0.28)
+                & (f_c[2:] > 0.28)
+                & (w_valid[:-2, None] > 0.15)
+                & (w_valid[2:, None] > 0.15)
+            )
+            f_temp_ok[1:-1] = torch.where(
+                nb_valid,
+                torch.exp(-(F.relu(spike - 0.42) / 0.25).square()),
+                torch.ones_like(spike),
+            )
 
         fw = f_base * f_agree * f_near * f_not_swapped * f_temp_ok * w_valid[:, None] * role20[None, :]
         hand_scales.append(span)
@@ -1251,6 +1261,9 @@ def optimize_sequence(
     if starts[-1] + cfg.chunk_size < T:
         starts.append(max(0, T - cfg.chunk_size))
 
+    # Disable per-chunk post-smoothing so incam & global smoothing are applied ONCE after blending
+    cfg_chunk = OptimizerConfig(**{**cfg.__dict__, "smooth_incam_s": 0.0, "smooth_global_s": 0.0})
+
     for ci, s in enumerate(starts):
         e = min(T, s + cfg.chunk_size)
         sub_sam = {k: v[s:e] for k, v in sam_init.items()}
@@ -1271,7 +1284,7 @@ def optimize_sequence(
             boxes[s:e],
             K_fullimg[s:e],
             fps,
-            cfg,
+            cfg_chunk,
             sub_R,
             visual_roll_rad,
             visual_roll_conf,
@@ -1350,17 +1363,25 @@ def optimize_sequence(
         )
 
     g6_base = (grot_acc / w_acc[:, None]).astype(np.float32)
-    ge_in, k70_in, jc_in, jr_in, v_in = _eval_full(g6_base, bpose_full, hand_full, camt_full)
-    if cfg.smooth_global_s > 0.0 and T >= 5:
+
+    def _smooth_full_np(sig_s: float):
+        if sig_s <= 0.0 or T < 5:
+            return g6_base, bpose_full, hand_full, camt_full
         from scipy.ndimage import gaussian_filter1d
 
-        sig = cfg.smooth_global_s * fps
+        sig = sig_s * fps
         g6_s = gaussian_filter1d(g6_base, sigma=sig, axis=0, mode="nearest").astype(np.float32)
         bp_s = bpose_full.copy()
         bp_s[:, :124] = gaussian_filter1d(bp_s[:, :124], sigma=sig, axis=0, mode="nearest").astype(np.float32)
         hp_s = gaussian_filter1d(hand_full, sigma=sig, axis=0, mode="nearest").astype(np.float32)
         ct_s = gaussian_filter1d(camt_full, sigma=sig * 1.15, axis=0, mode="nearest").astype(np.float32)
-        _, k70_f, jc_f, jr_f, verts_f = _eval_full(g6_s, bp_s, hp_s, ct_s)
+        return g6_s, bp_s, hp_s, ct_s
+
+    g6_in, bp_in, hp_in, ct_in = _smooth_full_np(cfg.smooth_incam_s)
+    ge_in, k70_in, jc_in, jr_in, v_in = _eval_full(g6_in, bp_in, hp_in, ct_in)
+    if abs(cfg.smooth_global_s - cfg.smooth_incam_s) > 1e-4:
+        g6_gl, bp_gl, hp_gl, ct_gl = _smooth_full_np(cfg.smooth_global_s)
+        _, k70_f, jc_f, jr_f, verts_f = _eval_full(g6_gl, bp_gl, hp_gl, ct_gl)
     else:
         k70_f, jc_f, jr_f, verts_f = k70_in, jc_in, jr_in, v_in
 
@@ -1406,11 +1427,11 @@ def optimize_sequence(
 
     opt_params = {
         "global_rot": ge_in,
-        "body_pose": bpose_full,
-        "hand": hand_full,
+        "body_pose": bp_in,
+        "hand": hp_in,
         "scale": shared_scale,
         "shape": shared_shape,
-        "cam_t": camt_full,
+        "cam_t": ct_in,
         "kps70_cam": k70_in,
         "jcoords_cam": jc_in,
         "jrots_native": jr_in,
