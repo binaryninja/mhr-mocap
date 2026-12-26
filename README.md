@@ -156,7 +156,7 @@ Measured end-to-end across Blackwell (SM 12.0) and Turing (SM 7.5, native FP16 T
 | **RTX 5090** (32 GB, SM 12.0) | `fast` / `balanced` / `accurate` | **28.2** / **32.8** / **48.1** | 3.65–3.76 / 4.34–4.44 GiB | 3.26 / 3.20 / 3.16 | 2.83 / 1.87 / 1.67 |
 | **RTX 2080 Ti** (11 GB, SM 7.5, shared w/ Blender) | `fast` / `balanced` / `accurate` | **52.8** / **94.7** / **139.0** | 3.07–3.20 / 3.33–3.55 GiB | 3.26 / 3.18 / 3.13 | 2.76 / 2.07 / 1.92 |
 | **RTX 2080 Ti** (11 GB, SM 7.5, Proxmox host) | `fast` / `balanced` / `accurate` | **72.9** / **115.2** / **170.3** | 3.07–3.20 / 3.33–3.55 GiB | 3.26 / 3.18 / 3.13 | 2.93 / 1.78 / 1.80 |
-| **Turing SM 7.5 @ 5.5 GiB hard cap** *(RTX 2060 6 GB VRAM budget)* | `fast` / `balanced` / `accurate` | **76.7** / **141.6** / **212.7** | **3.07–3.20 / 3.33–3.55 GiB** | 3.26 / 3.19 / 3.12 | 2.96 / 1.96 / 2.00 |
+| **RTX 2060** (6 GB, SM 7.5, 5.46 GiB free) | `fast` / `balanced` / `accurate` | **71.0** / **144.6** / **199.5** | **3.07–3.20 / 3.33–3.54 GiB** | 3.26 / 3.19 / 3.12 | 2.79 / 1.81 / 1.78 |
 
 *(Automatic VRAM adaptation scales batch sizes, sequential Flip-TTA, MoGe-2 resolution level, and optimizer chunk size based on available free VRAM; pre-Ampere GPUs automatically use native FP16 Tensor Cores instead of software-emulated BF16. Override detected VRAM with `MHR_MOCAP_VRAM_GB` if sharing a GPU.)*
 
@@ -177,7 +177,7 @@ Measured end-to-end across Blackwell (SM 12.0) and Turing (SM 7.5, native FP16 T
 ## Installation
 
 ### Requirements
-- Linux with NVIDIA CUDA GPU (`>= 6 GB VRAM`, Turing SM 7.5+ through Blackwell; tested on RTX 5090, RTX 2080 Ti 11 GB, and Turing SM 7.5 with a hard 5.5 GiB VRAM cap for 6 GB RTX 2060 class GPUs; CUDA 12.8 + PyTorch 2.8)
+- Linux with NVIDIA CUDA GPU (`>= 6 GB VRAM`, Turing SM 7.5+ through Blackwell; tested on RTX 5090 32 GB, RTX 2080 Ti 11 GB, and RTX 2060 6 GB; CUDA 12.8 + PyTorch 2.8)
 - Python `3.11` or `3.12`
 - `ffmpeg` and `ffprobe` on `PATH`
 
