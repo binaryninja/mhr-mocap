@@ -16,7 +16,7 @@ import torch
 from torchvision.transforms import ToTensor
 from tqdm import tqdm
 
-from mhr_mocap.assets import resolve_sam3db_repo
+from mhr_mocap.assets import gpu_vram_gb, resolve_sam3db_repo
 from mhr_mocap.video import frame_paths
 
 _EXPECTED_MISSING = re.compile(
@@ -65,7 +65,7 @@ class BatchedSAM3DBody:
         checkpoint_dir: Path | str,
         sam3db_repo: Path | None = None,
         device: str = "cuda",
-        batch_size: int = 16,
+        batch_size: int | None = None,
         use_hand_decoder: bool = True,
         thresh_wrist_angle: float = 1.85,
     ):
@@ -90,17 +90,36 @@ class BatchedSAM3DBody:
             from sam_3d_body.utils import recursive_to
 
             ckpt_dir = Path(checkpoint_dir)
-            with torch.device(device):
-                model, cfg = sam_3d_body.load_sam_3d_body(
-                    str(ckpt_dir / "model.ckpt"),
-                    device=device,
-                    mhr_path=str(ckpt_dir / "assets" / "mhr_model.pt"),
-                )
+            model, cfg = sam_3d_body.load_sam_3d_body(
+                str(ckpt_dir / "model.ckpt"),
+                device="cpu",
+                mhr_path=str(ckpt_dir / "assets" / "mhr_model.pt"),
+            )
+            # Deduplicate identical frozen MHR sub-module shared by body and hand heads (~662 MiB VRAM saved).
+            if (
+                hasattr(model, "head_pose")
+                and hasattr(model, "head_pose_hand")
+                and hasattr(model.head_pose, "mhr")
+                and hasattr(model.head_pose_hand, "mhr")
+            ):
+                model.head_pose_hand.mhr = model.head_pose.mhr
+            model = model.to(device)
 
         self.model = model.eval()
         self.cfg = cfg
         self.device = device
-        self.batch_size = batch_size
+        if batch_size is None:
+            vram_gb = gpu_vram_gb(device)
+            if vram_gb is None or vram_gb >= 18.0:
+                self.batch_size = 16
+            elif vram_gb >= 9.5:
+                self.batch_size = 4
+            elif vram_gb >= 7.5:
+                self.batch_size = 2
+            else:
+                self.batch_size = 1
+        else:
+            self.batch_size = int(batch_size)
         self.use_hand_decoder = use_hand_decoder
         self.thresh_wrist_angle = thresh_wrist_angle
         self._prepare_batch = prepare_batch
@@ -244,39 +263,51 @@ class BatchedSAM3DBody:
                     lbox_flip[:, 0] = W - lbox[:, 2] - 1
                     lbox_flip[:, 2] = W - lbox[:, 0] - 1
 
-                    l_items, r_items = [], []
+                    # Run left and right hand decoders sequentially to keep peak VRAM low on 6-11 GB GPUs
+                    l_items = []
                     for bi in range(B):
                         img_f = imgs[bi][:, ::-1].copy()
                         li = self._prepare_batch(img_f, self.tf_hand, lbox_flip[bi : bi + 1], cam_int=K_b[bi : bi + 1])
-                        ri = self._prepare_batch(imgs[bi], self.tf_hand, rbox[bi : bi + 1], cam_int=K_b[bi : bi + 1])
-                        del li["img_ori"], ri["img_ori"]
+                        del li["img_ori"]
                         l_items.append(li)
-                        r_items.append(ri)
-
                     batch_l = self._collate_prepared(l_items, K_b)
-                    batch_r = self._collate_prepared(r_items, K_b)
+                    sc_l = batch_l["bbox_scale"].flatten(0, 1).clone()
                     lhand_out = self.model.forward_step(batch_l, decoder_type="hand")
-                    rhand_out = self.model.forward_step(batch_r, decoder_type="hand")
+                    lh_raw = lhand_out["mhr_hand"]
+                    lh_scale_9 = ((scale_r_mean + scale_r_std * lh_raw["scale"][:, 8]) - scale_l_mean) / scale_l_std
+                    lh_rot_78 = lh_raw["joint_global_rots"][:, 42].clone()
+                    lh_rot_78[:, [1, 2], :] *= -1
+                    lh_hand_54 = lh_raw["hand"][:, 54:].clone()
+                    lh_kp2d_crop = lh_raw["pred_keypoints_2d_cropped"][:, 21:42].clone()
+                    lh_w2d = lh_raw["pred_keypoints_2d"][:, 41].clone()
+                    lh_w2d[:, 0] = W - 1 - lh_w2d[:, 0]
+                    del batch_l, lhand_out, lh_raw, l_items
 
-                    # Unflip left hand output
-                    lh = lhand_out["mhr_hand"]
-                    rh = rhand_out["mhr_hand"]
-                    lh["scale"][:, 9] = ((scale_r_mean + scale_r_std * lh["scale"][:, 8]) - scale_l_mean) / scale_l_std
-                    lh["joint_global_rots"][:, 78] = lh["joint_global_rots"][:, 42].clone()
-                    lh["joint_global_rots"][:, 78, [1, 2], :] *= -1
-                    lh["hand"][:, :54] = lh["hand"][:, 54:]
+                    r_items = []
+                    for bi in range(B):
+                        ri = self._prepare_batch(imgs[bi], self.tf_hand, rbox[bi : bi + 1], cam_int=K_b[bi : bi + 1])
+                        del ri["img_ori"]
+                        r_items.append(ri)
+                    batch_r = self._collate_prepared(r_items, K_b)
+                    sc_r = batch_r["bbox_scale"].flatten(0, 1).clone()
+                    rhand_out = self.model.forward_step(batch_r, decoder_type="hand")
+                    rh_raw = rhand_out["mhr_hand"]
+                    rh_scale_8 = rh_raw["scale"][:, 8].clone()
+                    rh_rot_42 = rh_raw["joint_global_rots"][:, 42].clone()
+                    rh_hand_54 = rh_raw["hand"][:, 54:].clone()
+                    rh_kp2d_crop = rh_raw["pred_keypoints_2d_cropped"][:, 21:42].clone()
+                    rh_w2d = rh_raw["pred_keypoints_2d"][:, 41].clone()
+                    del batch_r, rhand_out, rh_raw, r_items
 
                     # Decoupled validity checks:
                     # 1. Crop size (>28px recovers distant hands while rejecting degenerate boxes)
-                    sc_l = batch_l["bbox_scale"].flatten(0, 1)
-                    sc_r = batch_r["bbox_scale"].flatten(0, 1)
                     valid_sz = torch.stack([(sc_l > 28.0).all(dim=1), (sc_r > 28.0).all(dim=1)], dim=1)
                     # 2. Check ONLY the 21 hand keypoints (indices 21..41 in right/flipped-left hand crop),
                     #    NOT all 70 body keypoints!
                     valid_in = torch.stack(
                         [
-                            lh["pred_keypoints_2d_cropped"][:, 21:42].abs().amax(dim=(1, 2)) < 0.62,
-                            rh["pred_keypoints_2d_cropped"][:, 21:42].abs().amax(dim=(1, 2)) < 0.62,
+                            lh_kp2d_crop.abs().amax(dim=(1, 2)) < 0.62,
+                            rh_kp2d_crop.abs().amax(dim=(1, 2)) < 0.62,
                         ],
                         dim=1,
                     )
@@ -289,16 +320,11 @@ class BatchedSAM3DBody:
                     )
                     lowarm_rots = mhr["joint_global_rots"][:, lowarm_idxs]
                     wrist_zero = lowarm_rots @ hp.joint_rotation[wrist_twist_idxs]
-                    pred_wrist_global = torch.stack(
-                        [lh["joint_global_rots"][:, 78], rh["joint_global_rots"][:, 42]], dim=1
-                    )
+                    pred_wrist_global = torch.stack([lh_rot_78, rh_rot_42], dim=1)
                     fused_local = torch.einsum("kabc,kabd->kadc", pred_wrist_global, wrist_zero)
                     ang_diff = self._rot_angle_diff(ori_wrist_rm, fused_local)
                     valid_ang = ang_diff < self.thresh_wrist_angle
 
-                    lh_w2d = lh["pred_keypoints_2d"][:, 41].clone()
-                    lh_w2d[:, 0] = W - 1 - lh_w2d[:, 0]
-                    rh_w2d = rh["pred_keypoints_2d"][:, 41]
                     body_lw2d = mhr["pred_keypoints_2d"][:, 62]
                     body_rw2d = mhr["pred_keypoints_2d"][:, 41]
                     wdist_l = (lh_w2d - body_lw2d).norm(dim=-1) / sc_l[:, 0].clamp(min=28.0)
@@ -317,11 +343,11 @@ class BatchedSAM3DBody:
                     ).flatten(1, 2)
 
                     # Fuse ALL valid high-res finger poses AND hand scales (scale[:, 9]=left, scale[:, 8]=right)!
-                    upd_hand = torch.cat([lh["hand"][:, :54], rh["hand"][:, 54:]], dim=1).unflatten(1, (2, 54))
+                    upd_hand = torch.cat([lh_hand_54, rh_hand_54], dim=1).unflatten(1, (2, 54))
                     cur_hand = mhr["hand"].unflatten(1, (2, 54))
                     mhr["hand"] = torch.where(valid_fingers.unsqueeze(-1), upd_hand, cur_hand).flatten(1, 2)
-                    mhr["scale"][:, 9] = torch.where(valid_fingers[:, 0], lh["scale"][:, 9], mhr["scale"][:, 9])
-                    mhr["scale"][:, 8] = torch.where(valid_fingers[:, 1], rh["scale"][:, 8], mhr["scale"][:, 8])
+                    mhr["scale"][:, 9] = torch.where(valid_fingers[:, 0], lh_scale_9, mhr["scale"][:, 9])
+                    mhr["scale"][:, 8] = torch.where(valid_fingers[:, 1], rh_scale_8, mhr["scale"][:, 8])
 
                     # Re-evaluate MHR keypoints with fused hands, wrists, and hand scales
                     _, j3d, _, _, _ = hp.mhr_forward(

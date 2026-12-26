@@ -22,6 +22,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from mhr_mocap.assets import gpu_vram_gb
 from mhr_mocap.ground import (
     ContactAnalysis,
     FloorCalibration,
@@ -1217,6 +1218,19 @@ def optimize_sequence(
 ) -> tuple[dict[str, np.ndarray], FloorCalibration, ContactAnalysis]:
     """Optimize arbitrary-length sequence (single pass for T <= chunk_size, blended overlapping chunks if longer)."""
     T = len(kp2d_mhr70)
+    # Auto-cap chunk_size on low-VRAM GPUs (6-11 GB) so Stage-B 18k-vertex mesh autograd never OOMs
+    eff_chunk = cfg.chunk_size
+    if cfg.chunk_size == 512:
+        vram_gb = gpu_vram_gb(mhr_model.scale_mean.device)
+        if vram_gb is not None:
+            if vram_gb < 7.5:
+                eff_chunk = 96
+            elif vram_gb < 9.5:
+                eff_chunk = 160
+            elif vram_gb < 16.0:
+                eff_chunk = 256
+    if eff_chunk != cfg.chunk_size:
+        cfg = OptimizerConfig(**{**cfg.__dict__, "chunk_size": eff_chunk, "chunk_overlap": min(cfg.chunk_overlap, eff_chunk // 4)})
     if T <= cfg.chunk_size:
         return _optimize_window(
             mhr_model,

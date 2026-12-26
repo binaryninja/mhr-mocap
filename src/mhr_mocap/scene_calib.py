@@ -24,6 +24,7 @@ import cv2
 import numpy as np
 import torch
 
+from mhr_mocap.assets import gpu_vram_gb
 from mhr_mocap.video import frame_paths, read_frame_bgr
 
 log = logging.getLogger("mhr_mocap.scene_calib")
@@ -285,6 +286,9 @@ def estimate_scene_calibration(
     kf_confs: list[float] = []
     W = H = 0
 
+    vram_gb = gpu_vram_gb(device)
+    res_level = 9 if (vram_gb is None or vram_gb >= 9.0) else (7 if vram_gb >= 7.0 else 6)
+
     try:
         with torch.no_grad():
             for fi in kf_idxs:
@@ -292,7 +296,7 @@ def estimate_scene_calibration(
                 H, W = bgr.shape[:2]
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
                 img_t = torch.from_numpy(rgb).permute(2, 0, 1).float().to(device) / 255.0
-                out = model.infer(img_t)
+                out = model.infer(img_t, resolution_level=res_level)
                 K_norm = out["intrinsics"].detach().cpu().numpy()
                 f_px = float(0.5 * (K_norm[0, 0] * W + K_norm[1, 1] * H))
                 if np.isfinite(f_px) and f_px > 50.0:

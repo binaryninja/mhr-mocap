@@ -28,6 +28,7 @@ import torch
 from scipy.ndimage import gaussian_filter1d, median_filter
 from scipy.optimize import linear_sum_assignment
 
+from mhr_mocap.assets import gpu_vram_gb
 from mhr_mocap.video import frame_paths, read_frame_bgr
 
 log = logging.getLogger("mhr_mocap.tracker")
@@ -778,11 +779,20 @@ class PersonTracker:
         detector: Path | str = "fasterrcnn_v2",
         device: str = "cuda",
         conf: float = 0.35,
-        batch_size: int = 8,
+        batch_size: int | None = None,
     ) -> None:
         self.device = device
         self.conf = float(conf)
-        self.batch_size = int(batch_size)
+        if batch_size is None:
+            vram_gb = gpu_vram_gb(device)
+            if vram_gb is None or vram_gb >= 12.0:
+                self.batch_size = 8
+            elif vram_gb >= 7.5:
+                self.batch_size = 4
+            else:
+                self.batch_size = 2
+        else:
+            self.batch_size = int(batch_size)
         self.low_conf = min(0.15, max(0.05, self.conf * 0.45))
 
         det_str = str(detector)

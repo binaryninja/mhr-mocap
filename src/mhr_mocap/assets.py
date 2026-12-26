@@ -26,6 +26,28 @@ def default_cache_dir() -> Path:
     return (base / "mhr-mocap").resolve()
 
 
+def gpu_vram_gb(device: str | object = "cuda") -> float | None:
+    """Return usable CUDA VRAM budget in GiB for `device` (respects `MHR_MOCAP_VRAM_GB` override)."""
+    env = os.environ.get("MHR_MOCAP_VRAM_GB", "").strip()
+    if env:
+        try:
+            return max(1.0, float(env))
+        except ValueError:
+            pass
+    try:
+        import torch
+    except ImportError:
+        return None
+    dev = device if isinstance(device, torch.device) else torch.device(str(device))
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    idx = dev.index if dev.index is not None else torch.cuda.current_device()
+    free_b, total_b = torch.cuda.mem_get_info(idx)
+    alloc_b = torch.cuda.memory_allocated(idx)
+    usable_b = min(total_b, free_b + alloc_b)
+    return float(usable_b) / float(1024**3)
+
+
 def resolve_checkpoint_dir(root: Path | str | None = None) -> Path:
     if root is not None:
         return Path(root).expanduser().resolve()

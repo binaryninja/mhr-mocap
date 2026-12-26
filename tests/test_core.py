@@ -1093,6 +1093,25 @@ def test_canonical_smplx_betas_zeroed_and_hand_entry_guard():
     assert float(w_lf[1, 4]) > 0.75, f"Hand-entry frame 1 was falsely attenuated: w={float(w_lf[1, 4]):.3f}"
 
 
+def test_gpu_vram_gb_override_and_cpu_behavior(monkeypatch):
+    """Verify gpu_vram_gb honors MHR_MOCAP_VRAM_GB override and returns None for CPU devices."""
+    from mhr_mocap.assets import gpu_vram_gb
+
+    monkeypatch.delenv("MHR_MOCAP_VRAM_GB", raising=False)
+    assert gpu_vram_gb("cpu") is None
+
+    monkeypatch.setenv("MHR_MOCAP_VRAM_GB", "5.5")
+    assert gpu_vram_gb("cuda") == 5.5
+    assert gpu_vram_gb("cpu") == 5.5
+
+    monkeypatch.setenv("MHR_MOCAP_VRAM_GB", "0.2")
+    assert gpu_vram_gb("cuda") == 1.0
+
+    monkeypatch.setenv("MHR_MOCAP_VRAM_GB", "not-a-number")
+    assert gpu_vram_gb("cpu") is None
+
+
+
 
 
 

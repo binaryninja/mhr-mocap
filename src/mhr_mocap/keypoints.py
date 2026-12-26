@@ -15,10 +15,10 @@ import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
-from safetensors.torch import load_file
+from safetensors import safe_open
 from tqdm import tqdm
 
-from mhr_mocap.assets import resolve_sam3db_repo
+from mhr_mocap.assets import gpu_vram_gb, resolve_sam3db_repo
 from mhr_mocap.video import frame_paths
 
 RESOLUTIONS = {"1024x768": 2, "576x432": 4, "448x336": 8}
@@ -160,17 +160,43 @@ class Sapiens2Detector70:
         self.flip_tta = flip_tta
         self.device = device
         self.num_workers = num_workers
-        self.batch_size = max(1, RESOLUTIONS[resolution] // (2 if flip_tta else 1))
+        vram_gb = gpu_vram_gb(device)
+        self._sequential_tta = bool(flip_tta and vram_gb is not None and vram_gb <= 12.0)
+        if vram_gb is not None and vram_gb <= 12.0:
+            self.batch_size = 1 if resolution == "1024x768" else min(2, RESOLUTIONS[resolution])
+        else:
+            self.batch_size = max(1, RESOLUTIONS[resolution] // (2 if flip_tta else 1))
         self.flip_idx = torch.from_numpy(mhr70_flip_indices(sam3db_repo)).long().to(device)
 
         h, w = map(int, resolution.split("x"))
-        with torch.device(device):
+        # Stream FP32 safetensors one tensor at a time directly to FP16 on target device (~2.85 GB VRAM
+        # and ~50 MB CPU RAM peak instead of ~11.4 GB FP32 peak on GPU), enabling 6-11 GB Turing GPUs!
+        with torch.device("meta"):
             model = MODELS.build(copy.deepcopy(MODEL_CFG))
-        model.load_state_dict(load_file(str(checkpoint), device=device))
+        sd: dict[str, torch.Tensor] = {}
+        with safe_open(str(checkpoint), framework="pt", device="cpu") as f:
+            for k in f.keys():  # noqa: SIM118
+                t = f.get_tensor(k)
+                if t.is_floating_point():
+                    t = t.half()
+                sd[k] = t.to(device)
+        missing, _ = model.load_state_dict(sd, strict=False, assign=True)
+        del sd
+        if missing or any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers()):
+            # Fallback if a custom checkpoint omits initialized buffers
+            model = MODELS.build(copy.deepcopy(MODEL_CFG))
+            sd_cpu: dict[str, torch.Tensor] = {}
+            with safe_open(str(checkpoint), framework="pt", device="cpu") as f:
+                for k in f.keys():  # noqa: SIM118
+                    t = f.get_tensor(k)
+                    sd_cpu[k] = t.half() if t.is_floating_point() else t
+            model.backbone.half()
+            model.decode_head.half()
+            model.load_state_dict(sd_cpu, strict=True, assign=True)
+            del sd_cpu
+            model.to(device)
         self.preprocessor = MODELS.build(copy.deepcopy(DATA_PREPROCESSOR_CFG)).cpu()
-        model.to(device).eval()
-        model.backbone.half()
-        model.decode_head.half()
+        model.eval()
         self.model = model
 
         self.pipeline = Compose(
@@ -242,10 +268,17 @@ class Sapiens2Detector70:
                 metas = batch["metas"]
                 B = len(metas)
                 if self.flip_tta:
-                    inp_cat = torch.cat([inp, torch.flip(inp, dims=[3])], dim=0)
-                    hm_all = self.model(inp_cat)[:, :70].float()
-                    hm_o = hm_all[:B]
-                    hm_f = torch.flip(hm_all[B:][:, self.flip_idx], dims=[3])
+                    if self._sequential_tta:
+                        hm_o = self.model(inp)[:, :70].float()
+                        hm_f = torch.flip(
+                            self.model(torch.flip(inp, dims=[3]))[:, :70].float()[:, self.flip_idx],
+                            dims=[3],
+                        )
+                    else:
+                        inp_cat = torch.cat([inp, torch.flip(inp, dims=[3])], dim=0)
+                        hm_all = self.model(inp_cat)[:, :70].float()
+                        hm_o = hm_all[:B]
+                        hm_f = torch.flip(hm_all[B:][:, self.flip_idx], dims=[3])
                     hm_avg = 0.5 * (hm_o + hm_f)
                     k_o, s_o = _decode_udp_gpu(hm_o, self.codec)
                     k_f, s_f = _decode_udp_gpu(hm_f, self.codec)
